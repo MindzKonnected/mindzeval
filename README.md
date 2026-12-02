@@ -1,8 +1,20 @@
 # MindzEval
 
-MindzEval proves your SQL agent is accurate and safe before it reaches users, and keeps proving it on every change.
+**MindzEval proves your SQL agent is accurate and safe before it reaches users, and keeps proving it on every change.**
 
-> **Status: release `0.1.1`.** New here? Start with [getting started](docs/getting-started.md). Feedback and bug reports are welcome in the [issues](https://github.com/MindzKonnected/mindzeval/issues).
+[![PyPI](https://img.shields.io/pypi/v/mindzeval)](https://pypi.org/project/mindzeval/)
+[![Python 3.11+](https://img.shields.io/pypi/pyversions/mindzeval)](https://pypi.org/project/mindzeval/)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+
+> **Release `0.1.1` · New here?** Start with [getting started](docs/getting-started.md). **Tell us what you think** in [Discussions](https://github.com/MindzKonnected/mindzeval/discussions), or report an unexpected verdict via [My score looks wrong](https://github.com/MindzKonnected/mindzeval/issues/new/choose).
+
+```bash
+pip install mindzeval                 # or: pip install "mindzeval[postgres]"
+mindzeval quickstart demo && cd demo
+mindzeval run                         # scores an example agent; fails some cases on purpose
+```
+
+Requires Python 3.11 or newer.
 
 ## What it does
 
@@ -14,28 +26,6 @@ MindzEval proves your SQL agent is accurate and safe before it reaches users, an
 - **Works with any agent.** LangChain, LangGraph, CrewAI, LlamaIndex, the OpenAI Agents SDK, plain Python, or any HTTP service.
 - **Compares models and prompts.** Matrix runs evaluate every combination side by side.
 - **Read-only by design.** Every query MindzEval runs is parsed and refused unless it is a single read, then executed in a read-only transaction with a timeout.
-
-## Installation
-
-MindzEval requires Python 3.11 or newer:
-
-```bash
-# SQLite only
-pip install mindzeval
-
-# With PostgreSQL support
-pip install "mindzeval[postgres]"
-```
-
-## Quickstart
-
-```bash
-mindzeval quickstart demo
-cd demo
-mindzeval run
-```
-
-The example agent fails some cases on purpose so you can see what each verdict means.
 
 ## Your own agent
 

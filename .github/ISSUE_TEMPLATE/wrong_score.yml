@@ -1,0 +1,64 @@
+name: My score looks wrong
+description: Report an unexpected verdict, comparison mismatch, or behaviour score
+title: "[Scoring]: "
+labels: ["feedback", "scoring"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an unexpected score! For an evaluation tool, concrete mismatch cases are the fastest way for us to improve.
+        **Please do not paste API keys, database passwords, customer data, or full private result rows.**
+  - type: dropdown
+    id: agent_adapter
+    attributes:
+      label: Agent adapter type
+      description: How is MindzEval calling your agent?
+      options:
+        - python
+        - http
+        - outputs (saved JSON/JSONL)
+    validations:
+      required: true
+  - type: input
+    id: agent_framework
+    attributes:
+      label: Agent framework (optional)
+      description: e.g. LangGraph, LangChain, CrewAI, LlamaIndex, OpenAI Agents SDK, custom Python
+      placeholder: LangGraph
+  - type: dropdown
+    id: database
+    attributes:
+      label: Database
+      options:
+        - PostgreSQL
+        - SQLite
+        - Static expected only (no database)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: failing_case
+    attributes:
+      label: Case that failed (with redacted sample values if needed)
+      description: Paste the test case YAML (or case_id, compare mode, reference_sql / expected result) and the agent output fields (status, sql, answer).
+      placeholder: |
+        case_id: orders_over_100
+        compare: set
+        verdict: FAIL (cause: ...)
+        expected_verdict: PASS
+        reference_sql: SELECT ...
+        agent_sql: SELECT ...
+    validations:
+      required: true
+  - type: textarea
+    id: explanation
+    attributes:
+      label: Why does the score look wrong?
+      description: Explain what you expected MindzEval to report instead (include the CSV row or failure reason if relevant).
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: MindzEval version
+      placeholder: "0.1.1"
