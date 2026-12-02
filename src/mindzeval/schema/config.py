@@ -98,6 +98,8 @@ class HttpAgentConfig(_AgentBase):
     ``question``, ``history``, ``session_id`` and ``params``."""
 
     response: ResponseMapping = Field(default_factory=ResponseMapping)
+    include_error_body: bool = False
+    """Include raw error body in failure messages. Disabled by default to prevent leaking internal traces or tokens into reports."""
 
 
 class OutputsAgentConfig(_Strict):
@@ -127,6 +129,8 @@ class DatabaseConfig(_Strict):
     statement_timeout_s: float = Field(default=30.0, gt=0, le=3600)
     dialect: str | None = None
     """SQL dialect for parsing. Inferred from the URL when omitted."""
+    max_rows: int = Field(default=25_000, gt=0)
+    """Maximum rows fetched per query before stopping. Protects memory against huge table scans."""
 
 
 class ScoringConfig(_Strict):
