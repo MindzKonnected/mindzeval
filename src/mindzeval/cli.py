@@ -17,17 +17,27 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import os
 import sys
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from mindzeval._version import __version__
-from mindzeval.errors import ConfigError, MindzEvalError
-from mindzeval.loading import Project, load_project
+from mindzeval.errors import ConfigError, Issue, MindzEvalError
+from mindzeval.loading import Project, load_env_files, load_judge_file, load_project
 from mindzeval.results import TurnResult, Verdict
 from mindzeval.schema.case import Case
-from mindzeval.schema.config import HttpAgentConfig, OutputsAgentConfig, PythonAgentConfig
+from mindzeval.schema.config import (
+    BUILTIN_JUDGE_METRICS,
+    Config,
+    HttpAgentConfig,
+    JudgeConfig,
+    OutputsAgentConfig,
+    PythonAgentConfig,
+)
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -71,6 +81,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "the agent or the database, and does not need environment variables.",
     )
     _config_arg(lint)
+    lint.add_argument(
+        "--judge",
+        help="path to a standalone judge.yaml file (overrides judge in mindzeval.yaml)",
+    )
     lint.set_defaults(handler=_cmd_lint)
 
     validate = commands.add_parser(
@@ -90,6 +104,24 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--output", help="report directory (default: output.dir in the config)")
     run.add_argument(
         "--list", action="store_true", help="list what would run, without calling the agent"
+    )
+    run.add_argument(
+        "--judge",
+        help="path to a standalone judge.yaml file (overrides judge in mindzeval.yaml)",
+    )
+    run.add_argument(
+        "--judge-provider",
+        help="override AI judge provider (e.g. openai, google, perplexity, openai_compatible, custom)",
+    )
+    run.add_argument(
+        "--judge-model",
+        help="override AI judge model name dynamically (e.g. gpt-4o-mini, gemini-2.5-flash, sonar-pro)",
+    )
+    run.add_argument(
+        "--judge-metric",
+        action="append",
+        default=[],
+        help="judge metric preset name, 'name:criteria', or rubric text (repeatable; overrides judge.metrics)",
     )
     run.add_argument("-q", "--quiet", action="store_true", help="don't print a line per turn")
     run.set_defaults(handler=_cmd_run)
@@ -135,7 +167,10 @@ def _cmd_quickstart(args: argparse.Namespace) -> int:
 
 def _cmd_lint(args: argparse.Namespace) -> int:
     project = load_project(args.config, resolve_env=False)
-    config, cases = project.config, project.cases
+    config = _apply_judge_overrides(project.config, args, resolve_env=False)
+    if config is not project.config:
+        project = Project(config=config, cases=project.cases)
+    cases = project.cases
     turns = sum(len(c.turns) for c in cases)
     multi = sum(1 for c in cases if c.is_multi_turn)
     modes = Counter(str(t.compare) for c in cases for t in c.turns)
@@ -146,6 +181,16 @@ def _cmd_lint(args: argparse.Namespace) -> int:
     print(f"  database : {'configured' if config.database else 'not configured'}")
     print(f"  cases    : {len(cases)} ({turns} turns, {multi} multi-turn)")
     print("  compare  : " + ", ".join(f"{m} {n}" for m, n in sorted(modes.items())))
+    if config.judge is not None:
+        m_names = ", ".join(m.name for m in config.judge.metrics) or "none (case criteria only)"
+        print(f"  judge    : {config.judge.provider} / {config.judge.model} (metrics: {m_names})")
+        est_txt = _format_judge_estimate(config.judge, cases, len(config.matrix_combinations))
+        if est_txt:
+            print(f"  judge est: {est_txt}")
+        advisory_implicit = _implicit_advisory_rubrics(config.judge, cases)
+        if advisory_implicit:
+            names_txt = ", ".join(advisory_implicit)
+            print(f"  note     : custom rubric(s) default to advisory (gating: false): {names_txt}")
     combos = len(config.matrix_combinations)
     if combos > 1:
         print(f"  matrix   : {combos} combinations -> {combos * turns} agent calls per run")
@@ -153,6 +198,12 @@ def _cmd_lint(args: argparse.Namespace) -> int:
     needs_db = any(t.reference_sql for c in cases for t in c.turns)
     if needs_db and config.database is None:
         print("error: cases have reference_sql but no 'database' is configured", file=sys.stderr)
+        return EXIT_USAGE
+    needs_judge = any(t.expect.judge for c in cases for t in c.turns)
+    if needs_judge and config.judge is None:
+        print(
+            "error: cases have expect.judge criteria but no 'judge' is configured", file=sys.stderr
+        )
         return EXIT_USAGE
     return EXIT_OK
 
@@ -167,12 +218,15 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     if config.database is None:
         print("error: no 'database' is configured", file=sys.stderr)
         return EXIT_USAGE
-    with Database(
-        config.database.url.get_secret_value(),
-        statement_timeout_s=config.database.statement_timeout_s,
-        dialect=config.database.dialect,
-        max_rows=config.database.max_rows,
-    ) as db:
+    with (
+        _scoped_env(project.config.base_dir),
+        Database(
+            config.database.url.get_secret_value(),
+            statement_timeout_s=config.database.statement_timeout_s,
+            dialect=config.database.dialect,
+            max_rows=config.database.max_rows,
+        ) as db,
+    ):
         report = validate_cases(cases, db, config.validation)
 
     ok = 0
@@ -201,17 +255,28 @@ def _cmd_run(args: argparse.Namespace) -> int:
     from mindzeval.runner import run_project
 
     project = load_project(args.config)
-    config = project.config
+    config = _apply_judge_overrides(project.config, args)
+    if config is not project.config:
+        project = Project(config=config, cases=project.cases)
     cases = _selected(project, args)
     turns = sum(len(c.turns) for c in cases)
     combos = config.matrix_combinations
 
     print(f"MindzEval {__version__}  project: {config.project or '(unnamed)'}")
     print(f"agent: {_describe_agent(project)}")
+    if config.judge is not None and (
+        config.judge.metrics or any(t.expect.judge for c in cases for t in c.turns)
+    ):
+        metrics_txt = ", ".join(m.name for m in config.judge.metrics) or "case-level"
+        print(f"judge: {config.judge.provider} / {config.judge.model} ({metrics_txt})")
     print(
         f"cases: {len(cases)}  turns: {turns}  combinations: {len(combos)}  agent calls: {turns * len(combos)}"
     )
     if args.list:
+        if config.judge is not None:
+            est_txt = _format_judge_estimate(config.judge, cases, len(combos))
+            if est_txt:
+                print(f"judge calls (est.): {est_txt}")
         for combo in combos:
             label = ", ".join(f"{k}={v}" for k, v in combo.items())
             if label:
@@ -252,9 +317,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         else:
             print(f"[{done}/{total}] {mark:4s}  {label}{combo}  {detail[:90]}")
 
-    run = asyncio.run(
-        run_project(project, cases=cases, name=args.name, progress=progress, on_start=on_start)
-    )
+    with _scoped_env(project.config.base_dir):
+        run = asyncio.run(
+            run_project(project, cases=cases, name=args.name, progress=progress, on_start=on_start)
+        )
     rollup = build_rollup(run)
     print()
     print(format_summary(rollup))
@@ -273,6 +339,146 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _apply_judge_overrides(
+    config: Config, args: argparse.Namespace, *, resolve_env: bool = True
+) -> Config:
+    judge_file = getattr(args, "judge", None)
+    provider = getattr(args, "judge_provider", None)
+    model = getattr(args, "judge_model", None)
+    raw_metrics: list[str] = list(getattr(args, "judge_metric", []) or [])
+    if not (judge_file or provider or model or raw_metrics):
+        return config
+
+    base_judge = config.judge
+    if judge_file:
+        j_path = Path(judge_file)
+        if not j_path.is_absolute() and not j_path.is_file():
+            j_path = config.resolve_path(judge_file)
+        if not j_path.is_file():
+            raise ConfigError([Issue("--judge", f"judge file not found: {judge_file}")])
+        judge_env = (
+            {
+                **load_env_files(j_path.resolve().parent),
+                **load_env_files(config.base_dir),
+                **os.environ,
+            }
+            if resolve_env
+            else None
+        )
+        base_judge = load_judge_file(j_path, resolve_env=resolve_env, environ=judge_env)
+        if not (provider or model or raw_metrics):
+            return config.model_copy(update={"judge": base_judge})
+
+    base: dict[str, object] = base_judge.model_dump() if base_judge is not None else {}
+    if provider:
+        base["provider"] = provider
+    if model:
+        base["model"] = model
+    if not base.get("provider") or not base.get("model"):
+        raise ConfigError(
+            [
+                Issue(
+                    "judge",
+                    "both --judge-provider and --judge-model are required when 'judge' is not configured",
+                )
+            ]
+        )
+    if raw_metrics:
+        parsed_metrics: list[object] = []
+        for idx, item in enumerate(raw_metrics, start=1):
+            text = item.strip()
+            if text in BUILTIN_JUDGE_METRICS:
+                parsed_metrics.append(text)
+            elif ":" in text:
+                name, criteria = text.split(":", 1)
+                parsed_metrics.append({"name": name.strip(), "criteria": criteria.strip()})
+            else:
+                name = "cli_rubric" if len(raw_metrics) == 1 else f"cli_rubric_{idx}"
+                parsed_metrics.append({"name": name, "criteria": text})
+        base["metrics"] = parsed_metrics
+
+    try:
+        updated_judge = JudgeConfig.model_validate(base)
+    except ValidationError as exc:
+        raise ConfigError([Issue("judge", str(exc))]) from None
+    return config.model_copy(update={"judge": updated_judge})
+
+
+def _estimate_judge_calls(
+    judge: JudgeConfig,
+    cases: Sequence[Case],
+    combo_count: int,
+) -> tuple[int, int]:
+    """Return ``(always_calls, conditional_calls)`` across selected cases and combinations."""
+    always_per_combo = 0
+    conditional_per_combo = 0
+    for case in cases:
+        for turn in case.turns:
+            beh = turn.expected_behavior
+            for metric in judge.metrics:
+                if (
+                    metric.applies_to_behaviors
+                    and beh is not None
+                    and beh not in metric.applies_to_behaviors
+                ):
+                    continue
+                if metric.mode == "always":
+                    always_per_combo += 1
+                else:
+                    conditional_per_combo += 1
+            for criterion in turn.expect.judge:
+                if (
+                    criterion.applies_to_behaviors
+                    and beh is not None
+                    and beh not in criterion.applies_to_behaviors
+                ):
+                    continue
+                always_per_combo += 1
+    return always_per_combo * combo_count, conditional_per_combo * combo_count
+
+
+def _format_judge_estimate(
+    judge: JudgeConfig,
+    cases: Sequence[Case],
+    combo_count: int,
+) -> str | None:
+    always_calls, conditional_calls = _estimate_judge_calls(judge, cases, combo_count)
+    total_possible = always_calls + conditional_calls
+    if total_possible == 0:
+        return None
+    parts = [f"{always_calls} base"]
+    if conditional_calls:
+        parts.append(f"+ up to {conditional_calls} conditional (max {total_possible})")
+    if judge.max_calls is not None:
+        parts.append(f"capped at max_calls={judge.max_calls}")
+    return " ".join(parts)
+
+
+def _implicit_advisory_rubrics(judge: JudgeConfig, cases: Sequence[Case]) -> list[str]:
+    """Return names of custom or case-level rubrics that did not explicitly set ``gating``."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for metric in judge.metrics:
+        if (
+            "gating" not in metric.model_fields_set
+            and not metric.gating
+            and metric.name not in seen
+        ):
+            seen.add(metric.name)
+            names.append(metric.name)
+    for case in cases:
+        for turn in case.turns:
+            for criterion in turn.expect.judge:
+                if (
+                    "gating" not in criterion.model_fields_set
+                    and not criterion.gating
+                    and criterion.name not in seen
+                ):
+                    seen.add(criterion.name)
+                    names.append(criterion.name)
+    return names
+
+
 def _describe_agent(project: Project) -> str:
     agent = project.config.agent
     if isinstance(agent, PythonAgentConfig):
@@ -282,6 +488,21 @@ def _describe_agent(project: Project) -> str:
     if isinstance(agent, OutputsAgentConfig):
         return f"pre-generated outputs ({agent.path})"
     return "unknown"  # pragma: no cover
+
+
+@contextlib.contextmanager
+def _scoped_env(directory: Path) -> Iterator[None]:
+    """Temporarily apply ``.env`` / ``env.mindzeval`` / ``.env.mindzeval`` keys not in ``os.environ``."""
+    added: list[str] = []
+    for key, value in load_env_files(directory).items():
+        if key not in os.environ:
+            os.environ[key] = value
+            added.append(key)
+    try:
+        yield
+    finally:
+        for key in added:
+            os.environ.pop(key, None)
 
 
 def _utf8_output() -> None:

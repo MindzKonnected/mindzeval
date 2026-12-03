@@ -25,10 +25,12 @@ from pydantic import SecretStr, ValidationError
 from mindzeval.db import resolve_sqlite_url
 from mindzeval.errors import ConfigError, Issue
 from mindzeval.schema.case import Case
-from mindzeval.schema.config import Config
+from mindzeval.schema.config import Config, JudgeConfig
 
 CONFIG_FILENAMES = ("mindzeval.yaml", "mindzeval.yml")
+ENV_FILENAMES = (".env", "env.mindzeval", ".env.mindzeval")
 DATASET_SUFFIXES = (".yaml", ".yml", ".json", ".jsonl", ".csv")
+JUDGE_SUFFIXES = (".yaml", ".yml", ".json")
 
 #: Fields a dataset file's ``defaults`` block may set for every case in the file.
 DATASET_DEFAULTS = frozenset({"key", "compare", "tolerance", "tags", "category", "difficulty"})
@@ -55,8 +57,11 @@ Path_ = tuple[str | int, ...]
 Positions = dict[Path_, tuple[int, int | None]]
 
 _ENV_PATTERN = re.compile(r"\$\$|\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _URL_PASSWORD = re.compile(r"^[A-Za-z][\w+.-]*://[^/@:]*:([^@/]*)@")
-_SECRET_HEADERS = frozenset({"authorization", "x-api-key", "api-key", "proxy-authorization"})
+_SECRET_HEADERS = frozenset(
+    {"authorization", "x-api-key", "api-key", "proxy-authorization", "x-goog-api-key"}
+)
 
 
 @dataclass(frozen=True)
@@ -84,6 +89,97 @@ def find_config(start: str | Path | None = None) -> Path:
     )
 
 
+def load_env_files(directory: str | Path) -> dict[str, str]:
+    """Load key/value pairs from ``.env``, ``env.mindzeval``, and ``.env.mindzeval`` in ``directory``.
+
+    Files are read in order so ``.env.mindzeval`` overrides ``env.mindzeval``, which
+    overrides ``.env``. Process environment variables are not included here; use
+    :func:`resolve_environ` to merge with ``os.environ``.
+    """
+    base = Path(directory)
+    loaded: dict[str, str] = {}
+    for filename in ENV_FILENAMES:
+        env_path = base / filename
+        if env_path.is_file():
+            loaded.update(_parse_env_file(env_path))
+    return loaded
+
+
+def resolve_environ(
+    directory: str | Path,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return environment variables for ``directory``.
+
+    When ``environ`` is passed explicitly, it is used verbatim without reading disk
+    files so callers and tests stay isolated. Otherwise, values from ``.env``,
+    ``env.mindzeval``, and ``.env.mindzeval`` are merged under ``os.environ`` (real
+    environment variables always take precedence).
+    """
+    if environ is not None:
+        return dict(environ)
+    merged = load_env_files(directory)
+    merged.update(os.environ)
+    return merged
+
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    issues: list[Issue] = []
+    text = path.read_text(encoding="utf-8-sig")
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(("export ", "export\t")):
+            line = line[6:].lstrip()
+        key, sep, raw_val = line.partition("=")
+        if not sep:
+            issues.append(Issue(f"{path}:{lineno}", "expected KEY=VALUE in environment file"))
+            continue
+        key = key.strip()
+        if not _ENV_NAME_RE.match(key):
+            issues.append(Issue(f"{path}:{lineno}", f"invalid environment variable name '{key}'"))
+            continue
+        try:
+            values[key] = _parse_env_value(raw_val, source=f"{path}:{lineno}")
+        except ConfigError as exc:
+            issues.extend(exc.issues)
+    if issues:
+        raise ConfigError(issues)
+    return values
+
+
+def _parse_env_value(raw: str, *, source: str) -> str:
+    val = raw.lstrip()
+    if not val or val.startswith("#"):
+        return ""
+    if val[0] not in ("'", '"'):
+        return re.split(r"\s+#", val, maxsplit=1)[0].strip()
+
+    quote = val[0]
+    chars: list[str] = []
+    escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
+    i = 1
+    while i < len(val):
+        ch = val[i]
+        if quote == '"' and ch == "\\" and i + 1 < len(val):
+            nxt = val[i + 1]
+            chars.append(escapes.get(nxt, "\\" + nxt))
+            i += 2
+            continue
+        if ch == quote:
+            trailing = val[i + 1 :].strip()
+            if trailing and not trailing.startswith("#"):
+                raise ConfigError(
+                    [Issue(source, "unexpected text after closing quote in environment file")]
+                )
+            return "".join(chars)
+        chars.append(ch)
+        i += 1
+    raise ConfigError([Issue(source, "unclosed quote in environment file")])
+
+
 def load_config(
     path: str | Path,
     *,
@@ -101,14 +197,34 @@ def load_config(
     if not isinstance(data, dict):
         raise ConfigError([Issue(source, "the config file must be a mapping of settings")])
 
+    base_dir = path.resolve().parent
+    resolved_env = resolve_environ(base_dir, environ) if resolve_env else None
+
     issues = _secrets_written_inline(data, source, positions)
-    if resolve_env:
-        data = _interpolate(data, (), source, positions, environ or os.environ, issues)
+    if resolved_env is not None:
+        data = _interpolate(data, (), source, positions, resolved_env, issues)
     if issues:
         raise ConfigError(issues)
 
+    raw_judge = data.get("judge")
+    if isinstance(raw_judge, str) or (isinstance(raw_judge, dict) and "file" in raw_judge):
+        try:
+            data = {
+                **data,
+                "judge": _load_judge_ref(
+                    raw_judge,
+                    base_dir=base_dir,
+                    source=source,
+                    positions=positions,
+                    resolve_env=resolve_env,
+                    environ=resolved_env,
+                ),
+            }
+        except ConfigError as exc:
+            raise ConfigError(exc.issues) from None
+
     try:
-        config = Config.model_validate({**data, "base_dir": path.resolve().parent})
+        config = Config.model_validate({**data, "base_dir": base_dir})
     except ValidationError as exc:
         raise ConfigError(_issues_from(exc, source, data, positions)) from None
 
@@ -116,6 +232,88 @@ def load_config(
         url = resolve_sqlite_url(config.database.url.get_secret_value(), config.base_dir)
         config.database.url = SecretStr(url)
     return config
+
+
+def load_judge_file(
+    path: str | Path,
+    *,
+    resolve_env: bool = True,
+    environ: Mapping[str, str] | None = None,
+    overrides: Mapping[str, Any] | None = None,
+) -> JudgeConfig:
+    """Load and validate a standalone ``judge.yaml`` (or ``.yml`` / ``.json``) file."""
+    file_path = Path(path)
+    source = str(file_path)
+    if file_path.suffix.lower() not in JUDGE_SUFFIXES:
+        raise ConfigError(
+            [
+                Issue(
+                    source,
+                    f"unsupported judge file format '{file_path.suffix}' (use {JUDGE_SUFFIXES})",
+                )
+            ]
+        )
+    data, positions = _read_structured(file_path)
+    if not isinstance(data, dict):
+        raise ConfigError([Issue(source, "the judge file must be a mapping of settings")])
+
+    issues: list[Issue] = []
+    _check_judge_secrets(data, source, positions, (), issues)
+    if resolve_env:
+        resolved_env = resolve_environ(file_path.resolve().parent, environ)
+        data = _interpolate(data, (), source, positions, resolved_env, issues)
+    if issues:
+        raise ConfigError(issues)
+
+    merged = {**data, **dict(overrides or {})}
+    try:
+        return JudgeConfig.model_validate(merged)
+    except ValidationError as exc:
+        raise ConfigError(_issues_from(exc, source, merged, positions)) from None
+
+
+def _load_judge_ref(
+    raw_judge: str | dict[str, Any],
+    *,
+    base_dir: Path,
+    source: str,
+    positions: Positions,
+    resolve_env: bool,
+    environ: Mapping[str, str] | None,
+) -> JudgeConfig:
+    if isinstance(raw_judge, str):
+        ref = raw_judge.strip()
+        overrides: dict[str, Any] = {}
+        err_path: Path_ = ("judge",)
+    else:
+        ref = str(raw_judge.get("file", "")).strip()
+        overrides = {k: v for k, v in raw_judge.items() if k != "file"}
+        err_path = ("judge", "file")
+
+    if not ref:
+        raise ConfigError(
+            [_issue_at(source, positions, err_path, "judge file path must not be blank")]
+        )
+    is_python_target = (
+        isinstance(raw_judge, str)
+        and Path(ref).suffix.lower() not in JUDGE_SUFFIXES
+        and ":" in ref
+        and not (len(ref) > 2 and ref[1] == ":" and ref[2] in ("/", "\\"))
+    )
+    if is_python_target:
+        mod_part, _, attr_part = ref.partition(":")
+        if mod_part.endswith(".py"):
+            mod_part = mod_part[:-3].replace("/", ".").replace("\\", ".")
+        return JudgeConfig(provider="custom", model=attr_part, target=f"{mod_part}:{attr_part}")
+    target = Path(ref) if Path(ref).is_absolute() else base_dir / ref
+    if not target.is_file():
+        raise ConfigError([_issue_at(source, positions, err_path, f"judge file not found: {ref}")])
+    return load_judge_file(
+        target,
+        resolve_env=resolve_env,
+        environ=environ,
+        overrides=overrides,
+    )
 
 
 def load_cases(
@@ -543,29 +741,60 @@ def _secrets_written_inline(data: dict[str, Any], source: str, positions: Positi
 
     agent = data.get("agent")
     headers = agent.get("headers") if isinstance(agent, dict) else None
-    if isinstance(headers, dict):
-        for name, value in headers.items():
-            if (
-                str(name).lower() in _SECRET_HEADERS
-                and isinstance(value, str)
-                and "${" not in value
-            ):
-                issues.append(
-                    _issue_at(
-                        source,
-                        positions,
-                        ("agent", "headers", name),
-                        f"header '{name}' holds a credential; {hint}",
-                    )
-                )
+    _check_secret_headers(headers, source, positions, ("agent", "headers"), issues, hint)
+    _check_judge_secrets(data.get("judge"), source, positions, ("judge",), issues)
+    return issues
 
-    judge = data.get("judge")
-    api_key = judge.get("api_key") if isinstance(judge, dict) else None
+
+def _check_secret_headers(
+    headers: Any,
+    source: str,
+    positions: Positions,
+    path_prefix: Path_,
+    issues: list[Issue],
+    hint: str,
+) -> None:
+    if not isinstance(headers, dict):
+        return
+    for name, value in headers.items():
+        if str(name).lower() in _SECRET_HEADERS and isinstance(value, str) and "${" not in value:
+            issues.append(
+                _issue_at(
+                    source,
+                    positions,
+                    (*path_prefix, name),
+                    f"header '{name}' holds a credential; {hint}",
+                )
+            )
+
+
+def _check_judge_secrets(
+    judge: Any,
+    source: str,
+    positions: Positions,
+    path_prefix: Path_,
+    issues: list[Issue],
+) -> None:
+    if not isinstance(judge, dict):
+        return
+    hint = "use an environment variable reference like ${NAME} instead of a literal value"
+    api_key = judge.get("api_key")
     if isinstance(api_key, str) and "${" not in api_key:
         issues.append(
-            _issue_at(source, positions, ("judge", "api_key"), f"the API key is literal; {hint}")
+            _issue_at(
+                source, positions, (*path_prefix, "api_key"), f"the API key is literal; {hint}"
+            )
         )
-    return issues
+    _check_secret_headers(
+        judge.get("headers"), source, positions, (*path_prefix, "headers"), issues, hint
+    )
+    metrics = judge.get("metrics")
+    if isinstance(metrics, list):
+        for idx, metric in enumerate(metrics):
+            if isinstance(metric, dict):
+                _check_judge_secrets(
+                    metric, source, positions, (*path_prefix, "metrics", idx), issues
+                )
 
 
 # ---------------------------------------------------------------------------

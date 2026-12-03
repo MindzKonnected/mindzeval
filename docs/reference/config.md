@@ -4,7 +4,7 @@ MindzEval reads `mindzeval.yaml` from the working directory, or the file given w
 
 ## Secrets
 
-Never write credentials into the file. Reference environment variables:
+Never write credentials into the file. Reference environment variables (either set in your shell/CI, or saved once in a gitignored `.env.mindzeval`, `env.mindzeval`, or `.env` file next to `mindzeval.yaml` — real shell/CI variables always override file entries):
 
 - `${NAME}` is replaced with the variable's value. A missing variable is an error, with its line number.
 - `${NAME:-default}` uses `default` when the variable is unset or empty.
@@ -81,10 +81,16 @@ matrix:                            # run every combination, compare side by side
   model: [gpt-5, claude-sonnet]
   prompt_version: [v1, v2]
 
-judge:                             # reserved for LLM-based checks; unused in this release
-  provider: openai
+judge:                             # optional AI-as-a-Judge (stays idle unless metrics or expect.judge are set)
+  provider: openai                 # openai | google | perplexity | openai_compatible | custom
   model: gpt-5-mini
   api_key: ${OPENAI_API_KEY}
+  metrics:                         # preset names or custom rubrics
+    - faithfulness
+    - name: tone_and_clarity
+      criteria: Answer clearly states metrics, units, and timeframe without internal jargon.
+      inputs: [question, answer]
+      threshold: 0.7
 
 output:
   dir: mindzeval-results
@@ -93,6 +99,7 @@ output:
 thresholds:                        # CI fails when a set threshold isn't met
   execution_accuracy: 0.8
   behavior_accuracy: 0.9
+  judge_pass_rate: 0.8
   max_evaluator_errors: 0
 ```
 
@@ -128,3 +135,19 @@ The orphan check uses foreign keys declared in the database, plus any `relations
 ## Databases
 
 Postgres and SQLite in this release. For Postgres, install `mindzeval[postgres]`. SQLite files are opened read-only and never created. Every query runs inside a read-only transaction with the statement timeout, and is refused unless it is a single read statement.
+
+## AI as a Judge (optional)
+
+Deterministic SQL and behaviour grading remain on by default. You can configure the judge either inline in `mindzeval.yaml`, in a dedicated **`judge.yaml`** file (`judge: judge.yaml` or `judge: {file: judge.yaml, model: gpt-5}`), via Python target shorthand (`judge: my_judge.py:evaluate`), or on the command line (`mindzeval run --judge judge.yaml`, `--judge-provider`, `--judge-model`, `--judge-metric`).
+
+| Provider | Default endpoint | Environment API key |
+|---|---|---|
+| `openai` | `https://api.openai.com/v1/chat/completions` | `OPENAI_API_KEY` |
+| `google` (`gemini`) | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
+| `perplexity` | `https://api.perplexity.ai/chat/completions` | `PERPLEXITY_API_KEY` or `PPLX_API_KEY` |
+| `openai_compatible` | Requires `base_url` | `OPENAI_API_KEY` (optional for local servers) |
+| `custom` | Requires `target: module.path:callable_or_class` | User-managed |
+
+**Built-in metric presets:** `faithfulness` (`when: answer`, `gating: true`), `answer_relevance` (`when: answer`, `gating: true`), `clarify_quality` (`when: [clarify, decline]`, `gating: true`), `sql_adjudicator` (`kind: diagnostic`, `gating: false`, `disputed_only` — reports failure labels without affecting `judge_pass_rate`). Custom rubrics and `expect.judge` criteria default to `gating: false` (advisory) unless `gating: true` is explicitly set, and accept `criteria`, optional `steps`, `inputs` (`question`, `answer`, `sql`, `agent_rows`, `reference_sql`, `reference_rows`, `execution`, `history`, `context`), `scale`, `threshold`, `mode` (`always` | `on_fail` | `disputed_only`), `kind` (`rubric` | `diagnostic`), `when` (`applies_to_behaviors`: `answer` | `clarify` | `decline`), `gating`, and optional per-metric `provider`/`model` overrides. Top-level `judge` also supports `redact_pii: true` (column-name masking on `safety.pii_columns` is exact; prose redaction is best-effort), `max_calls` (per-run call budget), and `fail_on_budget_skip: false` (fail CI if `max_calls` skips any gating check). Note: Perplexity's search-augmented models are best reserved for exploratory checks rather than strict CI gating.
+
+See the [AI as a Judge guide](../guides/ai-judge.md) for architecture details, custom rubric examples, and execution flow.

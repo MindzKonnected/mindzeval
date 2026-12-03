@@ -32,12 +32,19 @@ from mindzeval.adapters import (
     build_adapter,
     load_target,
 )
-from mindzeval.db import Database
+from mindzeval.db import Database, QueryResult
 from mindzeval.errors import ConfigError, Issue
-from mindzeval.loading import Project
+from mindzeval.judge import (
+    PROMPT_VERSION,
+    JudgeModel,
+    JudgePool,
+    metric_rubric_hash,
+    score_judge,
+)
+from mindzeval.loading import Project, resolve_environ
 from mindzeval.results import Finding, TurnResult, decide
 from mindzeval.schema.case import Case, CompareMode, Tolerance
-from mindzeval.schema.config import Config, OutputsAgentConfig
+from mindzeval.schema.config import Config, JudgeConfig, OutputsAgentConfig
 from mindzeval.scoring.behavior import score_behavior
 from mindzeval.scoring.custom import CustomResult, ScoreContext, Scorer, run_scorer
 from mindzeval.scoring.execution import score_execution
@@ -89,6 +96,7 @@ async def run_project(
     name: str | None = None,
     adapter: Adapter | None = None,
     database: Database | None = None,
+    judge: JudgeModel | None = None,
     progress: Progress | None = None,
     on_start: OnStart | None = None,
 ) -> RunResult:
@@ -103,6 +111,31 @@ async def run_project(
         raise ConfigError(
             [Issue("database", "cases have reference_sql but no database is configured")]
         )
+    has_case_judge = any(t.expect.judge for c in selected for t in c.turns)
+    if has_case_judge and config.judge is None and judge is None:
+        raise ConfigError(
+            [Issue("judge", "cases have expect.judge criteria but no judge is configured")]
+        )
+    judge_config: JudgeConfig | None = config.judge
+    if judge_config is None and judge is not None and has_case_judge:
+        judge_config = JudgeConfig(provider=judge.provider, model=judge.model)
+
+    has_judge_checks = bool(judge_config is not None and (judge_config.metrics or has_case_judge))
+    judge_pool: JudgePool | None = None
+    if has_judge_checks and judge_config is not None:
+        judge_pool = JudgePool(
+            judge_config,
+            base_dir=config.base_dir,
+            environ=resolve_environ(config.base_dir),
+            default_judge=judge,
+        )
+        # Validate primary judge credentials eagerly before spending time calling the agent.
+        uses_default_judge = has_case_judge or any(
+            m.provider is None and m.mode == "always" for m in judge_config.metrics
+        )
+        if uses_default_judge:
+            judge_pool.get()
+
     own_db = database is None and config.database is not None
     if database is None and config.database is not None:
         database = Database(
@@ -151,7 +184,12 @@ async def run_project(
             {} if isinstance(config.agent, OutputsAgentConfig) else dict(config.agent.params)
         )
 
-        async def one_case(case: Case, combo_index: int, combo: dict[str, Any]) -> None:
+        async def one_case(
+            case: Case,
+            combo_index: int,
+            combo: dict[str, Any],
+            turn_seq_start: int,
+        ) -> None:
             async with semaphore:
                 await _run_case(
                     case,
@@ -163,14 +201,23 @@ async def run_project(
                     config=config,
                     validation=validation,
                     scorers=scorers,
+                    judge_config=judge_config if has_judge_checks else None,
+                    judge_pool=judge_pool,
+                    turn_seq_start=turn_seq_start,
                     report=report,
                     report_start=report_start,
                 )
 
-        await asyncio.gather(
-            *(one_case(case, i, combo) for i, combo in enumerate(combos) for case in selected)
-        )
+        case_tasks = []
+        seq_cursor = 0
+        for i, combo in enumerate(combos):
+            for case in selected:
+                case_tasks.append(one_case(case, i, combo, seq_cursor))
+                seq_cursor += len(case.turns)
+        await asyncio.gather(*case_tasks)
     finally:
+        if judge_pool is not None:
+            await judge_pool.aclose()
         if own_adapter:
             await agent.aclose()
         if own_db and database is not None:
@@ -194,7 +241,12 @@ async def run_project(
         results=results,
         combos=combos,
         validation=validation,
-        metadata=_metadata(config, selected, agent),
+        metadata=_metadata(
+            config,
+            selected,
+            agent,
+            judge_config=judge_config if has_judge_checks else None,
+        ),
     )
 
 
@@ -209,84 +261,128 @@ async def _run_case(
     config: Config,
     validation: ValidationReport | None,
     scorers: list[tuple[str, Scorer]],
+    judge_config: JudgeConfig | None = None,
+    judge_pool: JudgePool | None = None,
+    turn_seq_start: int = 0,
     report: Callable[[TurnResult], Any],
     report_start: Callable[[str, int], Any] | None = None,
 ) -> None:
     history: list[Message] = []
     for index, turn in enumerate(case.turns):
-        check = validation.get(case.id, index) if validation else None
-        findings = list(check.findings) if check else []
-        if (
-            turn.reference_sql is None
-            and turn.has_static_expected
-            and not any(f.check == "static_expected" for f in findings)
-        ):
-            findings.append(
-                Finding(
-                    "static_expected",
-                    "warn",
-                    "no reference_sql provided; evaluated against static expected result",
+        turn_seq = turn_seq_start + index
+        try:
+            check = validation.get(case.id, index) if validation else None
+            findings = list(check.findings) if check else []
+            if (
+                turn.reference_sql is None
+                and turn.has_static_expected
+                and not any(f.check == "static_expected" for f in findings)
+            ):
+                findings.append(
+                    Finding(
+                        "static_expected",
+                        "warn",
+                        "no reference_sql provided; evaluated against static expected result",
+                    )
                 )
+
+            result = TurnResult(
+                case_id=case.id,
+                turn=index,
+                question=turn.question,
+                compare=str(turn.compare),
+                expected_behavior=turn.expected_behavior,
+                category=case.category,
+                difficulty=case.difficulty,
+                tags=list(case.tags),
+                combo=dict(combo),
+                findings=findings,
+                blocked=bool(check and check.blocked),
+                reference_sql=turn.reference_sql,
             )
 
-        result = TurnResult(
-            case_id=case.id,
-            turn=index,
-            question=turn.question,
-            compare=str(turn.compare),
-            expected_behavior=turn.expected_behavior,
-            category=case.category,
-            difficulty=case.difficulty,
-            tags=list(case.tags),
-            combo=dict(combo),
-            findings=findings,
-            blocked=bool(check and check.blocked),
-            reference_sql=turn.reference_sql,
-        )
+            if result.blocked and not case.is_multi_turn:
+                decide(result, expects_execution=False)
+                await report(result)
+                return
 
-        if result.blocked and not case.is_multi_turn:
-            decide(result, expects_execution=False)
-            await report(result)
-            return
+            if report_start is not None:
+                await report_start(case.id, index)
 
-        if report_start is not None:
-            await report_start(case.id, index)
-
-        request = AgentRequest(
-            question=turn.question,
-            history=list(history),
-            session_id=session_id,
-            case_id=case.id,
-            turn=index,
-            params=params,
-        )
-        started = time.perf_counter()
-        try:
-            response = await agent.call(request)
-        except AgentError as exc:
+            request = AgentRequest(
+                question=turn.question,
+                history=list(history),
+                session_id=session_id,
+                case_id=case.id,
+                turn=index,
+                params=params,
+            )
+            started = time.perf_counter()
+            try:
+                response = await agent.call(request)
+            except AgentError as exc:
+                result.latency_ms = (time.perf_counter() - started) * 1000
+                result.error_kind, result.error_message = str(exc.kind), exc.message
+                result.attempts = getattr(exc, "attempts", 1)
+                decide(
+                    result, expects_execution=bool(turn.reference_sql or turn.has_static_expected)
+                )
+                await report(result)
+                history.append(Message("user", turn.question))
+                continue
             result.latency_ms = (time.perf_counter() - started) * 1000
-            result.error_kind, result.error_message = str(exc.kind), exc.message
-            result.attempts = getattr(exc, "attempts", 1)
-            decide(result, expects_execution=bool(turn.reference_sql or turn.has_static_expected))
+            result.attempts = int(response.metadata.pop("_attempts", 1))
+            result.response = response
+
+            if not result.blocked:
+                reference = await asyncio.to_thread(
+                    _score, result, case, index, check, db, config, scorers, params
+                )
+                if not result.blocked and judge_config is not None and judge_pool is not None:
+                    has_det_failure = _has_deterministic_failure(result, turn)
+                    j_scores, j_errors = await score_judge(
+                        judge_config=judge_config,
+                        pool=judge_pool,
+                        case=case,
+                        turn=turn,
+                        turn_index=index,
+                        response=response,
+                        reference=reference,
+                        history=history,
+                        execution=result.execution,
+                        has_deterministic_failure=has_det_failure,
+                        safety_config=config.safety,
+                        budget_turn_seq=turn_seq,
+                    )
+                    result.judge = j_scores
+                    result.evaluator_errors.extend(j_errors)
+            decide(
+                result,
+                expects_execution=bool(turn.reference_sql or turn.has_static_expected)
+                and not result.blocked,
+            )
             await report(result)
+
             history.append(Message("user", turn.question))
-            continue
-        result.latency_ms = (time.perf_counter() - started) * 1000
-        result.attempts = int(response.metadata.pop("_attempts", 1))
-        result.response = response
+            if response.answer:
+                history.append(Message("assistant", response.answer))
+        finally:
+            if judge_pool is not None:
+                await judge_pool.notify_budget_turn(turn_seq)
 
-        if not result.blocked:
-            await asyncio.to_thread(_score, result, case, index, check, db, config, scorers, params)
-        decide(
-            result,
-            expects_execution=bool(turn.reference_sql or turn.has_static_expected)
-            and not result.blocked,
-        )
-        await report(result)
 
-        history.append(Message("user", turn.question))
-        if response.answer:
-            history.append(Message("assistant", response.answer))
+def _has_deterministic_failure(result: TurnResult, turn: Any) -> bool:
+    if result.safety is not None and result.safety.checked and not result.safety.passed:
+        return True
+    if result.behavior is not None and result.behavior.failed:
+        return True
+    expects_exec = bool(turn.reference_sql or turn.has_static_expected)
+    if expects_exec and result.execution is not None:
+        if result.execution.sql_error or result.execution.comparison is None:
+            return True
+        if not result.execution.comparison.correct:
+            return True
+    return any(c.passed is False for c in result.custom)
 
 
 def _score(
@@ -298,7 +394,7 @@ def _score(
     config: Config,
     scorers: list[tuple[str, Scorer]],
     params: dict[str, Any],
-) -> None:
+) -> QueryResult | None:
     turn = case.turns[index]
     response = result.response
     assert response is not None
@@ -380,6 +476,7 @@ def _score(
             continue
         if isinstance(outcome, CustomResult):
             result.custom.append(outcome)
+    return reference
 
 
 def run(project: Project, **kwargs: Any) -> RunResult:
@@ -391,11 +488,17 @@ def _now() -> str:
     return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
 
 
-def _metadata(config: Config, cases: Sequence[Case], agent: Adapter) -> dict[str, Any]:
+def _metadata(
+    config: Config,
+    cases: Sequence[Case],
+    agent: Adapter,
+    *,
+    judge_config: JudgeConfig | None = None,
+) -> dict[str, Any]:
     digest = hashlib.sha256()
     for case in cases:
         digest.update(case.model_dump_json().encode())
-    return {
+    meta: dict[str, Any] = {
         "mindzeval_version": __version__,
         "agent": getattr(agent, "name", "agent"),
         "agent_type": config.agent.type,
@@ -404,6 +507,18 @@ def _metadata(config: Config, cases: Sequence[Case], agent: Adapter) -> dict[str
         "cases": len(cases),
         "git_commit": _git_commit(config),
     }
+    if judge_config is not None:
+        meta["judge"] = {
+            "provider": judge_config.provider,
+            "model": judge_config.model,
+            "temperature": judge_config.temperature,
+            "prompt_version": PROMPT_VERSION,
+            "redact_pii": judge_config.redact_pii,
+            "max_calls": judge_config.max_calls,
+            "metrics": [m.name for m in judge_config.metrics],
+            "rubric_hashes": {m.name: metric_rubric_hash(m) for m in judge_config.metrics},
+        }
+    return meta
 
 
 def _git_commit(config: Config) -> str | None:

@@ -6,7 +6,7 @@
 [![Python 3.11+](https://img.shields.io/pypi/pyversions/mindzeval)](https://pypi.org/project/mindzeval/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-> **Release `0.1.1` · New here?** Start with [getting started](docs/getting-started.md). **Tell us what you think** in [Discussions](https://github.com/MindzKonnected/mindzeval/discussions), or report an unexpected verdict via [My score looks wrong](https://github.com/MindzKonnected/mindzeval/issues/new/choose).
+> **Release `0.2.0` · New here?** Start with [getting started](docs/getting-started.md). **Tell us what you think** in [Discussions](https://github.com/MindzKonnected/mindzeval/discussions), or report an unexpected verdict via [My score looks wrong](https://github.com/MindzKonnected/mindzeval/issues/new/choose).
 
 ```bash
 pip install mindzeval                 # or: pip install "mindzeval[postgres]"
@@ -25,6 +25,7 @@ Requires Python 3.11 or newer.
 - **Checks safety.** Write attempts, forbidden tables and PII in results or answers.
 - **Works with any agent.** LangChain, LangGraph, CrewAI, LlamaIndex, the OpenAI Agents SDK, plain Python, or any HTTP service.
 - **Compares models and prompts.** Matrix runs evaluate every combination side by side.
+- **Optional AI-as-a-Judge rubrics.** Grade prose faithfulness, custom qualitative rules, and SQL failure causes alongside deterministic execution checks.
 - **Read-only by design.** Every query MindzEval runs is parsed and refused unless it is a single read, then executed in a read-only transaction with a timeout.
 
 ## Your own agent
@@ -65,6 +66,7 @@ mindzeval run        # evaluate; exits 1 if thresholds aren't met
 - [Getting started](docs/getting-started.md): install, try the example, connect your agent
 - [Integration examples](https://github.com/MindzKonnected/mindzeval-integration-examples): runnable examples per framework, starting with LangGraph
 - [Connecting your agent](docs/guides/connecting-agents.md): Python, LangGraph, LangChain, CrewAI, HTTP, saved outputs, model comparison
+- [AI as a Judge](docs/guides/ai-judge.md): faithfulness, custom rubrics, providers, privacy redaction, and budgets
 - [Case format](docs/reference/case-format.md)
 - [Config file](docs/reference/config.md)
 - [Agent result record](docs/reference/agent-response.md)

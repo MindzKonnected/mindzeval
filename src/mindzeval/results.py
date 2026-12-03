@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from mindzeval.judge.rubric import JudgeScore
 from mindzeval.schema.response import AgentResponse, Behavior
 from mindzeval.scoring.behavior import BehaviorScore
 from mindzeval.scoring.custom import CustomResult
@@ -61,6 +62,7 @@ CAUSES = (
     "wrong_values",
     "wrong_reason",
     "trace_mismatch",
+    "judge_check_failed",
     "custom_check_failed",
 )
 
@@ -98,6 +100,7 @@ class TurnResult:
     execution: ExecutionScore | None = None
     behavior: BehaviorScore | None = None
     safety: SafetyScore | None = None
+    judge: list[JudgeScore] = field(default_factory=list)
     custom: list[CustomResult] = field(default_factory=list)
     evaluator_errors: list[str] = field(default_factory=list)
     """MindzEval-side problems on this turn. Never counted against the agent."""
@@ -157,6 +160,17 @@ def decide(result: TurnResult, *, expects_execution: bool) -> None:
                 failures.append(("wrong_reason", check.detail))
             elif check.name.startswith("trace."):
                 failures.append(("trace_mismatch", f"{check.name}: {check.detail}"))
+
+    for j_score in result.judge:
+        if j_score.passed is None or not j_score.gating:
+            continue
+        checked = True
+        if not j_score.passed:
+            score_txt = f"{j_score.score:.2f}" if j_score.score is not None else "n/a"
+            detail = f"{j_score.name} ({score_txt} < {j_score.threshold:.2f})"
+            if j_score.reason:
+                detail += f": {j_score.reason}"
+            failures.append(("judge_check_failed", detail))
 
     for custom in result.custom:
         if custom.passed is None:

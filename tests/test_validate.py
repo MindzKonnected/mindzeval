@@ -156,3 +156,63 @@ def test_static_expected_validation(linked_db: Path) -> None:
     assert len(check.findings) == 1
     assert check.findings[0].check == "static_expected"
     assert check.findings[0].severity == "warn"
+
+
+def test_orphans_ignores_unused_self_and_secondary_foreign_keys(tmp_path: Path) -> None:
+    path = tmp_path / "fk_edges.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE posts (
+            id INTEGER PRIMARY KEY,
+            parent_id INTEGER REFERENCES posts(id),
+            score INTEGER
+        );
+        INSERT INTO posts VALUES (1, NULL, 10), (2, 1, 5), (3, 999, 3);
+
+        CREATE TABLE players (
+            api_id INTEGER PRIMARY KEY,
+            alt_id INTEGER UNIQUE
+        );
+        CREATE TABLE stats (
+            id INTEGER PRIMARY KEY,
+            api_id INTEGER REFERENCES players(api_id),
+            alt_id INTEGER REFERENCES players(alt_id),
+            rating INTEGER
+        );
+        INSERT INTO players VALUES (1, 100), (2, 200);
+        INSERT INTO stats VALUES (1, 1, 100, 80), (2, 2, 999, 90);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    findings = _findings(
+        path,
+        _cases(
+            {
+                "id": "self_fk_unused",
+                "reference_sql": "SELECT count(id) FROM posts WHERE score < 20",
+                "compare": "scalar",
+            },
+            {
+                "id": "self_fk_used",
+                "reference_sql": "SELECT count(DISTINCT parent_id) FROM posts",
+                "compare": "scalar",
+            },
+            {
+                "id": "secondary_fk_unused",
+                "reference_sql": "SELECT avg(s.rating) FROM players p JOIN stats s ON p.api_id = s.api_id",
+                "compare": "scalar",
+            },
+            {
+                "id": "using_join_orphan",
+                "reference_sql": "SELECT count(*) FROM stats s LEFT JOIN players p USING (alt_id)",
+                "compare": "scalar",
+            },
+        ),
+    )
+    assert findings["self_fk_unused"] == []
+    assert findings["self_fk_used"] == ["orphans"]
+    assert findings["secondary_fk_unused"] == []
+    assert findings["using_join_orphan"] == ["orphans"]
