@@ -64,8 +64,8 @@ mindzeval run        # evaluate; exits 1 if thresholds aren't met
 ## Documentation
 
 - [Getting started](docs/getting-started.md): install, try the example, connect your agent
-- [Integration examples](https://github.com/MindzKonnected/mindzeval-integration-examples): runnable examples per framework, starting with LangGraph
-- [Connecting your agent](docs/guides/connecting-agents.md): Python, LangGraph, LangChain, CrewAI, HTTP, saved outputs, model comparison
+- [Integration examples](https://github.com/MindzKonnected/mindzeval-integration-examples): runnable SQL agent examples (LangGraph, LlamaIndex, CrewAI)
+- [Connecting your agent](docs/guides/connecting-agents.md): Python, LangGraph, LangChain, CrewAI, LlamaIndex, HTTP, saved outputs, model comparison
 - [AI as a Judge](docs/guides/ai-judge.md): faithfulness, custom rubrics, providers, privacy redaction, and budgets
 - [Case format](docs/reference/case-format.md)
 - [Config file](docs/reference/config.md)

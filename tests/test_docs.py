@@ -125,3 +125,32 @@ def test_crewai_adapter_snippet_extraction() -> None:
     }
     assert res_b["sql"] == "SELECT 3"
     assert res_b["rows"] == [{"y": 2}]
+
+
+def test_llamaindex_adapter_snippet_extraction() -> None:
+    @dataclass
+    class MockLlamaIndexResponse:
+        text: str
+        metadata: dict[str, Any] | None = None
+
+        def __str__(self) -> str:
+            return self.text
+
+    response = MockLlamaIndexResponse(
+        text="There are 42 Sci-Fi films.",
+        metadata={"sql_query": "SELECT COUNT(*) FROM films WHERE genre = 'Sci-Fi'"},
+    )
+
+    # Follows the exact logic documented in connecting-agents.md
+    metadata = getattr(response, "metadata", None) or {}
+    sql = metadata.get("sql_query")
+    res = {"answer": str(response), "sql": sql, "status": "answer"}
+
+    assert res["answer"] == "There are 42 Sci-Fi films."
+    assert res["sql"] == "SELECT COUNT(*) FROM films WHERE genre = 'Sci-Fi'"
+    assert res["status"] == "answer"
+
+    # Gracefully handles responses where metadata is None
+    empty_response = MockLlamaIndexResponse(text="I couldn't answer that.", metadata=None)
+    empty_metadata = getattr(empty_response, "metadata", None) or {}
+    assert empty_metadata.get("sql_query") is None

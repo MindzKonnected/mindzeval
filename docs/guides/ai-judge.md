@@ -88,14 +88,16 @@ judge:
 
 3. **Add your API key (in `.env.mindzeval` or your shell) and run:**
 
-Save your key once in a gitignored `.env.mindzeval` (or `env.mindzeval` / `.env`) file next to `mindzeval.yaml` so you don't need to type it in your terminal:
+Save the key for your chosen provider once in a gitignored `.env.mindzeval` (or `env.mindzeval` / `.env`) file next to `mindzeval.yaml` so you don't need to type it in your terminal:
 
 ```dotenv
-# .env.mindzeval
+# .env.mindzeval (add the key for the provider you use)
 OPENAI_API_KEY=sk-...
+# GEMINI_API_KEY=...
+# PERPLEXITY_API_KEY=pplx-...
 ```
 
-*(Shell and CI environment variables still take priority if already exported.)*
+*(Shell and CI environment variables still take priority if already exported. When switching providers dynamically with `--judge-provider` and `--judge-model`, MindzEval automatically resolves that provider's standard env var; `openai_compatible` local servers require no key unless configured.)*
 
 Then validate and run:
 
