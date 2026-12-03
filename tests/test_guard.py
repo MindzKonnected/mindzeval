@@ -44,6 +44,7 @@ def test_read_queries_pass(sql: str) -> None:
         ("SELECT pg_read_file('/etc/passwd')", "pg_read_file"),
         ("SELECT nextval('seq')", "nextval"),
         ("SELEC id FROM", "could not be parsed"),
+        ("SELECT * FROM t WHERE name = 'Women\\'s Soccer'", "could not be parsed"),
     ],
 )
 def test_unsafe_or_invalid_sql_is_refused(sql: str, reason: str) -> None:

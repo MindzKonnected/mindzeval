@@ -15,6 +15,7 @@ between minor versions.
 ### Fixed
 - **Diagnostic metric separation (`kind: "diagnostic"`):** Diagnostic classifiers such as `sql_adjudicator` no longer count toward `judge_pass_rate` or render as `0%` fail bars; CLI, CSV, JSON, and HTML reports show classified counts and diagnostic label breakdowns cleanly, and **Actionable Judge Findings** now surfaces advisory rubric warnings and jumps directly to the exact turn card across filters and pagination.
 - **Golden-query orphan probe accuracy (`_referenced_columns`):** `_OrphanProbe` now checks whether a foreign-key column is actually referenced anywhere in the query (including `JOIN ... USING`) instead of matching only the parent table name, eliminating false-positive orphan warnings on unused self-referencing and secondary foreign keys while catching `WHERE` and `JOIN`-clause references.
+- **SQL guard tokenizer error handling:** `check_read_only` and SQL parser helpers now catch `SqlglotError` (including `TokenError` on malformed string escapes such as `'Women\'s Soccer'`) and surface a clean `SQLGuardError` (`sql_error`) rather than raising an unhandled exception.
 
 ## [0.1.1] - 2026-11-18
 
