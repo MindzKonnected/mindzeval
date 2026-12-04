@@ -4,9 +4,9 @@
 
 [![PyPI](https://img.shields.io/pypi/v/mindzeval)](https://pypi.org/project/mindzeval/)
 [![Python 3.11+](https://img.shields.io/pypi/pyversions/mindzeval)](https://pypi.org/project/mindzeval/)
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://github.com/MindzKonnected/mindzeval/blob/main/LICENSE)
 
-> **Release `0.2.1` · New here?** Start with [getting started](docs/getting-started.md). **Tell us what you think** in [Discussions](https://github.com/MindzKonnected/mindzeval/discussions), or report an unexpected verdict via [My score looks wrong](https://github.com/MindzKonnected/mindzeval/issues/new/choose).
+> **Release `0.2.2` · New here?** Start with [getting started](https://github.com/MindzKonnected/mindzeval/blob/main/docs/getting-started.md). **Tell us what you think** in [Discussions](https://github.com/MindzKonnected/mindzeval/discussions), or report an unexpected verdict via [My score looks wrong](https://github.com/MindzKonnected/mindzeval/issues/new/choose).
 
 ```bash
 pip install mindzeval                 # or: pip install "mindzeval[postgres]"
@@ -65,24 +65,24 @@ mindzeval run        # evaluate; exits 1 if thresholds aren't met
 
 Connect your existing SQL agent with zero mandatory framework dependencies — either via MindzEval's built-in duck-typed helpers (`mindzeval.integrations`) or the generic `type: python` / `type: http` adapters:
 
-- **[LangChain](docs/integrations/langchain.md):** Wrap `create_sql_agent` / `AgentExecutor` with `langchain_sql_adapter` to extract answers and executed SQL from `intermediate_steps`.
-- **[LangGraph](docs/integrations/langgraph.md):** Connect compiled `StateGraph` agents (both stateful `thread_id` checkpointers and stateless `history`) with `langgraph_adapter`.
-- **[LlamaIndex](docs/integrations/llamaindex.md):** Evaluate `NLSQLTableQueryEngine` (`response.metadata["sql_query"]`) and LlamaIndex `Workflow` SQL agents via `llamaindex_adapter`.
-- **[CrewAI](docs/integrations/crewai.md):** Wrap crews or crew factories with `crewai_adapter`, extracting `json_dict`, `pydantic`, or `raw` outputs cleanly.
-- **[Custom Python agents](docs/integrations/custom-agents.md):** Keep full flexibility with any sync/async Python function (`type: python`) returning `answer` and `sql` / `rows`.
-- **[HTTP-based agents](docs/integrations/custom-agents.md#http-based-agents):** Score TypeScript, Go, Java, or microservice SQL agents directly over REST (`type: http`).
+- **[LangChain](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/langchain.md):** Wrap `create_sql_agent` / `AgentExecutor` with `langchain_sql_adapter` to extract answers and executed SQL from `intermediate_steps`.
+- **[LangGraph](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/langgraph.md):** Connect compiled `StateGraph` agents (both stateful `thread_id` checkpointers and stateless `history`) with `langgraph_adapter`.
+- **[LlamaIndex](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/llamaindex.md):** Evaluate `NLSQLTableQueryEngine` (`response.metadata["sql_query"]`) and LlamaIndex `Workflow` SQL agents via `llamaindex_adapter`.
+- **[CrewAI](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/crewai.md):** Wrap crews or crew factories with `crewai_adapter`, extracting `json_dict`, `pydantic`, or `raw` outputs cleanly.
+- **[Custom Python agents](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/custom-agents.md):** Keep full flexibility with any sync/async Python function (`type: python`) returning `answer` and `sql` / `rows`.
+- **[HTTP-based agents](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/custom-agents.md#http-based-agents):** Score TypeScript, Go, Java, or microservice SQL agents directly over REST (`type: http`).
 
 ## Documentation
 
-- [Getting started](docs/getting-started.md): install, try the example, connect your agent
+- [Getting started](https://github.com/MindzKonnected/mindzeval/blob/main/docs/getting-started.md): install, try the example, connect your agent
 - [Integration examples](https://github.com/MindzKonnected/mindzeval-integration-examples): runnable SQL agent examples (LangChain, LangGraph, LlamaIndex, CrewAI)
-- [Connecting your agent](docs/guides/connecting-agents.md): Python, LangGraph, LangChain, CrewAI, LlamaIndex, HTTP, saved outputs, model comparison
-- [AI as a Judge](docs/guides/ai-judge.md): faithfulness, custom rubrics, providers, privacy redaction, and budgets
-- [Case format](docs/reference/case-format.md)
-- [Config file](docs/reference/config.md)
-- [Agent result record](docs/reference/agent-response.md)
-- [Reading results](docs/reference/results.md): verdicts, numbers, failure causes, exit codes
-- [Custom scorers](docs/guides/custom-scorers.md)
+- [Connecting your agent](https://github.com/MindzKonnected/mindzeval/blob/main/docs/guides/connecting-agents.md): Python, LangGraph, LangChain, CrewAI, LlamaIndex, HTTP, saved outputs, model comparison
+- [AI as a Judge](https://github.com/MindzKonnected/mindzeval/blob/main/docs/guides/ai-judge.md): faithfulness, custom rubrics, providers, privacy redaction, and budgets
+- [Case format](https://github.com/MindzKonnected/mindzeval/blob/main/docs/reference/case-format.md)
+- [Config file](https://github.com/MindzKonnected/mindzeval/blob/main/docs/reference/config.md)
+- [Agent result record](https://github.com/MindzKonnected/mindzeval/blob/main/docs/reference/agent-response.md)
+- [Reading results](https://github.com/MindzKonnected/mindzeval/blob/main/docs/reference/results.md): verdicts, numbers, failure causes, exit codes
+- [Custom scorers](https://github.com/MindzKonnected/mindzeval/blob/main/docs/guides/custom-scorers.md)
 
 ## Development
 
@@ -98,4 +98,4 @@ Work happens on `development` through pull requests. `main` is the default branc
 
 ## License
 
-MindzEval is licensed under the [Apache License 2.0](LICENSE).
+MindzEval is licensed under the [Apache License 2.0](https://github.com/MindzKonnected/mindzeval/blob/main/LICENSE).
