@@ -6,7 +6,7 @@
 [![Python 3.11+](https://img.shields.io/pypi/pyversions/mindzeval)](https://pypi.org/project/mindzeval/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-> **Release `0.2.0` · New here?** Start with [getting started](docs/getting-started.md). **Tell us what you think** in [Discussions](https://github.com/MindzKonnected/mindzeval/discussions), or report an unexpected verdict via [My score looks wrong](https://github.com/MindzKonnected/mindzeval/issues/new/choose).
+> **Release `0.2.1` · New here?** Start with [getting started](docs/getting-started.md). **Tell us what you think** in [Discussions](https://github.com/MindzKonnected/mindzeval/discussions), or report an unexpected verdict via [My score looks wrong](https://github.com/MindzKonnected/mindzeval/issues/new/choose).
 
 ```bash
 pip install mindzeval                 # or: pip install "mindzeval[postgres]"
@@ -61,10 +61,21 @@ mindzeval validate   # check reference queries against the database
 mindzeval run        # evaluate; exits 1 if thresholds aren't met
 ```
 
+## Framework Integrations
+
+Connect your existing SQL agent with zero mandatory framework dependencies — either via MindzEval's built-in duck-typed helpers (`mindzeval.integrations`) or the generic `type: python` / `type: http` adapters:
+
+- **[LangChain](docs/integrations/langchain.md):** Wrap `create_sql_agent` / `AgentExecutor` with `langchain_sql_adapter` to extract answers and executed SQL from `intermediate_steps`.
+- **[LangGraph](docs/integrations/langgraph.md):** Connect compiled `StateGraph` agents (both stateful `thread_id` checkpointers and stateless `history`) with `langgraph_adapter`.
+- **[LlamaIndex](docs/integrations/llamaindex.md):** Evaluate `NLSQLTableQueryEngine` (`response.metadata["sql_query"]`) and LlamaIndex `Workflow` SQL agents via `llamaindex_adapter`.
+- **[CrewAI](docs/integrations/crewai.md):** Wrap crews or crew factories with `crewai_adapter`, extracting `json_dict`, `pydantic`, or `raw` outputs cleanly.
+- **[Custom Python agents](docs/integrations/custom-agents.md):** Keep full flexibility with any sync/async Python function (`type: python`) returning `answer` and `sql` / `rows`.
+- **[HTTP-based agents](docs/integrations/custom-agents.md#http-based-agents):** Score TypeScript, Go, Java, or microservice SQL agents directly over REST (`type: http`).
+
 ## Documentation
 
 - [Getting started](docs/getting-started.md): install, try the example, connect your agent
-- [Integration examples](https://github.com/MindzKonnected/mindzeval-integration-examples): runnable SQL agent examples (LangGraph, LlamaIndex, CrewAI)
+- [Integration examples](https://github.com/MindzKonnected/mindzeval-integration-examples): runnable SQL agent examples (LangChain, LangGraph, LlamaIndex, CrewAI)
 - [Connecting your agent](docs/guides/connecting-agents.md): Python, LangGraph, LangChain, CrewAI, LlamaIndex, HTTP, saved outputs, model comparison
 - [AI as a Judge](docs/guides/ai-judge.md): faithfulness, custom rubrics, providers, privacy redaction, and budgets
 - [Case format](docs/reference/case-format.md)

@@ -11,6 +11,8 @@ from mindzeval import load_cases, load_config
 
 DOCS = Path(__file__).resolve().parents[1] / "docs" / "reference"
 GUIDES = Path(__file__).resolve().parents[1] / "docs" / "guides"
+INTEGRATIONS_DOCS = Path(__file__).resolve().parents[1] / "docs" / "integrations"
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _first_yaml_block(text: str, after: str) -> str:
@@ -154,3 +156,30 @@ def test_llamaindex_adapter_snippet_extraction() -> None:
     empty_response = MockLlamaIndexResponse(text="I couldn't answer that.", metadata=None)
     empty_metadata = getattr(empty_response, "metadata", None) or {}
     assert empty_metadata.get("sql_query") is None
+
+
+def test_integration_docs_configs_and_links_valid(tmp_path: Path) -> None:
+    # All integration guides referenced by README must exist and load clean configs/datasets
+    expected = ("langchain.md", "langgraph.md", "llamaindex.md", "crewai.md", "custom-agents.md")
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "## Framework Integrations" in readme
+    for fname in expected:
+        guide_path = INTEGRATIONS_DOCS / fname
+        assert guide_path.exists(), f"missing integration guide {guide_path}"
+        assert f"docs/integrations/{fname}" in readme
+
+        text = guide_path.read_text(encoding="utf-8")
+        cfg_yaml = _first_yaml_block(text, "## 5. `mindzeval.yaml` configuration")
+        ds_yaml = _first_yaml_block(text, "## 6. Sample dataset (`dataset.yaml`)")
+
+        case_file = tmp_path / f"{guide_path.stem}_dataset.yaml"
+        case_file.write_text(ds_yaml, encoding="utf-8")
+        cases = load_cases([str(case_file)])
+        assert len(cases) >= 2
+
+        # Write matching dataset.yaml alongside temp mindzeval.yaml for config loader
+        (tmp_path / "dataset.yaml").write_text(ds_yaml, encoding="utf-8")
+        cfg_file = tmp_path / "mindzeval.yaml"
+        cfg_file.write_text(cfg_yaml, encoding="utf-8")
+        cfg = load_config(cfg_file, environ={"AGENT_TOKEN": "tok"})
+        assert cfg.agent.type in ("python", "http")

@@ -15,6 +15,12 @@ from mindzeval.errors import (
     QueryTimeoutError,
     SQLGuardError,
 )
+from mindzeval.integrations import (
+    crewai_adapter,
+    langchain_sql_adapter,
+    langgraph_adapter,
+    llamaindex_adapter,
+)
 from mindzeval.loading import (
     Project,
     find_config,
@@ -60,7 +66,11 @@ __all__ = [
     "TurnResult",
     "Verdict",
     "__version__",
+    "crewai_adapter",
     "find_config",
+    "langchain_sql_adapter",
+    "langgraph_adapter",
+    "llamaindex_adapter",
     "load_cases",
     "load_config",
     "load_judge_file",
