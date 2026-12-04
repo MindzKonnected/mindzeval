@@ -4,6 +4,17 @@ All notable changes to MindzEval are recorded here. The project follows
 [semantic versioning](https://semver.org/); until `1.0` the public interfaces may change
 between minor versions.
 
+## [0.2.1] - 2026-12-04
+
+### Added
+- **Zero-dependency framework integration helpers (`mindzeval.integrations`):** Added `langgraph_adapter`, `langchain_sql_adapter`, `llamaindex_adapter`, and `crewai_adapter` (re-exported at package top level via `mindzeval`) using pure duck typing so `import mindzeval.integrations` requires zero framework dependencies.
+  - `langgraph_adapter`: supports stateful (`thread_id` without duplicating history) and stateless (`history`) `StateGraph` execution plus tool-call SQL extraction.
+  - `langchain_sql_adapter`: supports sync/async `create_sql_agent` / `AgentExecutor` calls and resilient SQL extraction from `intermediate_steps` or `messages`.
+  - `llamaindex_adapter`: supports `NLSQLTableQueryEngine` (`response.metadata['sql_query']`) and LlamaIndex `Workflow` orchestration (`start_event_factory`, `StopEvent.result`).
+  - `crewai_adapter`: supports `Crew` instances or factory callables via `kickoff` / `kickoff_async`, extracting `json_dict`, `pydantic.model_dump()`, and `raw` text.
+- **Dedicated integration documentation (`docs/integrations/`):** Added step-by-step guides (`langchain.md`, `langgraph.md`, `llamaindex.md`, `crewai.md`, `custom-agents.md`) covering built-in helpers alongside generic `type: python` and `type: http` setups, plus a `Framework Integrations` section in `README.md`.
+- **Integration & docs tests:** Added comprehensive tests in `tests/test_integrations.py` (verifying zero-framework imports, sync/async calls, stateful/stateless memory, custom hooks, error wrapping, and generic Python/HTTP compatibility) and `tests/test_docs.py` validation across `docs/integrations/*.md`.
+
 ## [0.2.0] - 2026-12-03
 
 ### Added

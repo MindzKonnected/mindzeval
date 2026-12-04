@@ -2,6 +2,9 @@
 
 MindzEval calls your agent once per turn and needs back a [result record](../reference/agent-response.md): at least the **answer** and the **SQL** it ran (or the **rows**). Returning `status` (`answer` / `clarify` / `decline`) turns on behaviour scoring.
 
+For complete step-by-step walkthroughs (covering both the zero-dependency helpers in `mindzeval.integrations` and the generic Python/HTTP adapters), see the framework guides:
+[LangChain](../integrations/langchain.md) · [LangGraph](../integrations/langgraph.md) · [LlamaIndex](../integrations/llamaindex.md) · [CrewAI](../integrations/crewai.md) · [Custom Python & HTTP](../integrations/custom-agents.md).
+
 Pick the option that matches how your agent runs.
 
 | Your agent is… | Use | Effort |
