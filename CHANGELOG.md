@@ -4,6 +4,11 @@ All notable changes to MindzEval are recorded here. The project follows
 [semantic versioning](https://semver.org/); until `1.0` the public interfaces may change
 between minor versions.
 
+## [0.2.2] - 2026-12-04
+
+### Fixed
+- **PyPI README documentation links:** Replaced relative `docs/...` and `LICENSE` links in `README.md` with absolute GitHub URLs so every documentation and license link on PyPI resolves properly instead of 404ing.
+
 ## [0.2.1] - 2026-12-04
 
 ### Added
