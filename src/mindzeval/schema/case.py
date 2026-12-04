@@ -101,6 +101,61 @@ class ToleranceOverride(BaseModel):
         return base.model_copy(update=changes) if changes else base
 
 
+JudgeInputField = Literal[
+    "question",
+    "answer",
+    "sql",
+    "agent_rows",
+    "reference_sql",
+    "reference_rows",
+    "execution",
+    "history",
+    "context",
+]
+
+
+def _default_case_judge_inputs() -> list[JudgeInputField]:
+    return ["question", "answer", "sql", "agent_rows"]
+
+
+class JudgeCriterion(BaseModel):
+    """A case-level AI-judge rubric criterion declared on ``expect.judge``."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    name: str = Field(default="case_rubric", min_length=1)
+    criteria: str = Field(min_length=1)
+    inputs: list[JudgeInputField] = Field(default_factory=_default_case_judge_inputs)
+    scale: tuple[float, float] = (1.0, 5.0)
+    threshold: float = Field(default=0.7, ge=0.0, le=1.0)
+    applies_to_behaviors: list[Behavior] | None = Field(
+        default=None,
+        validation_alias=AliasChoices("applies_to_behaviors", "when"),
+    )
+    gating: bool = False
+
+    @field_validator("applies_to_behaviors", mode="before")
+    @classmethod
+    def _normalize_behaviors(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return [value]
+        return value
+
+    @field_validator("applies_to_behaviors")
+    @classmethod
+    def _non_empty_behaviors(cls, value: list[Behavior] | None) -> list[Behavior] | None:
+        if value is not None and not value:
+            raise ValueError("applies_to_behaviors / when must include at least one behavior")
+        return value
+
+    @field_validator("scale")
+    @classmethod
+    def _valid_scale(cls, value: tuple[float, float]) -> tuple[float, float]:
+        if value[1] <= value[0]:
+            raise ValueError("scale max must be greater than scale min")
+        return value
+
+
 class Expectation(BaseModel):
     """What a correct agent does on this turn, beyond returning the right data."""
 
@@ -116,6 +171,23 @@ class Expectation(BaseModel):
 
     trace: dict[str, Any] = Field(default_factory=dict)
     """Trace assertions: ``{"dotted.path": expected_value}`` against the agent's trace."""
+
+    judge: list[JudgeCriterion] = Field(default_factory=list)
+    """Per-case AI-judge criteria evaluated when a judge is configured."""
+
+    @field_validator("judge", mode="before")
+    @classmethod
+    def _normalize_judge_criteria(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        out = []
+        for idx, item in enumerate(value, start=1):
+            if isinstance(item, str):
+                name = "case_rubric" if len(value) == 1 else f"case_rubric_{idx}"
+                out.append({"name": name, "criteria": item})
+            else:
+                out.append(item)
+        return out
 
 
 class Turn(BaseModel):
@@ -248,11 +320,12 @@ class Turn(BaseModel):
             self.compare is CompareMode.NONE
             and behavior is None
             and not self.expect.trace
+            and not self.expect.judge
             and not self.has_static_expected
         ):
             raise ValueError(
                 "this turn checks nothing: add a reference_sql, an expected result, "
-                "an expected behavior, or trace assertions"
+                "an expected behavior, trace assertions, or judge criteria"
             )
         if self.expect_empty and isinstance(self.expected_rows, int) and self.expected_rows != 0:
             raise ValueError("expect_empty is set but expected_rows is not 0")

@@ -26,6 +26,7 @@
 | uncapped accuracy | The agent's SQL re-run without its display `LIMIT`. "Was the query right?" |
 | correct but capped | Wrong as shown, exact match uncapped: a display limit, not a logic error |
 | behavior accuracy | Answer / clarify / decline checks that passed |
+| judge pass rate | Scoring AI-judge rubric checks (`kind: rubric`) that met their threshold (when `judge` or `expect.judge` is enabled; diagnostic classifiers such as `sql_adjudicator` are reported separately) |
 | precision / recall | Of what the agent returned, how much was right / of the right answer, how much it found |
 
 High precision with low recall means the agent's filter is too strict (or truncated); low precision with high recall means too loose.
@@ -50,7 +51,7 @@ Each failed turn has exactly one cause, chosen in this order:
 | `missing_rows`, `extra_rows`, `wrong_rows` | Too strict / too loose / both |
 | `no_single_value`, `wrong_value` | Count or total cases |
 | `wrong_groups`, `wrong_values` | Grouped cases: different groups / same groups, different values |
-| `wrong_reason`, `trace_mismatch`, `custom_check_failed` | Reason, trace or custom checks |
+| `wrong_reason`, `trace_mismatch`, `judge_check_failed`, `custom_check_failed` | Reason, trace, gating AI-judge rubric, or custom scorer checks |
 
 ## Evaluator health
 

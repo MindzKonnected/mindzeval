@@ -4,15 +4,18 @@ from mindzeval.schema.case import (
     Case,
     CompareMode,
     Expectation,
+    JudgeCriterion,
     Tolerance,
     ToleranceOverride,
     Turn,
 )
 from mindzeval.schema.config import (
+    BUILTIN_JUDGE_METRICS,
     Config,
     DatabaseConfig,
     HttpAgentConfig,
     JudgeConfig,
+    JudgeMetricConfig,
     OutputConfig,
     OutputsAgentConfig,
     PythonAgentConfig,
@@ -26,6 +29,7 @@ from mindzeval.schema.config import (
 from mindzeval.schema.response import AgentResponse, Behavior, ToolCall, Usage
 
 __all__ = [
+    "BUILTIN_JUDGE_METRICS",
     "AgentResponse",
     "Behavior",
     "Case",
@@ -35,6 +39,8 @@ __all__ = [
     "Expectation",
     "HttpAgentConfig",
     "JudgeConfig",
+    "JudgeCriterion",
+    "JudgeMetricConfig",
     "OutputConfig",
     "OutputsAgentConfig",
     "PythonAgentConfig",

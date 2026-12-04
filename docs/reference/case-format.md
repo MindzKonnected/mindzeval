@@ -28,6 +28,7 @@ A **case** is a test question and what a correct agent does with it. Cases live 
 | `expect.behavior` | `answer`, `clarify` or `decline`. `behaviour` is accepted too |
 | `expect.reason` | The reason the agent should report when it asks or declines |
 | `expect.trace` | `{"dotted.path": value}` assertions against the agent's trace |
+| `expect.judge` | List of AI-judge criteria strings or `{name, criteria, threshold, gating, inputs, when}` objects (custom/case criteria default to `gating: false` advisory unless `gating: true` is set) |
 | `tolerance` | Per-case overrides of the comparison policy (see the config reference) |
 | `expected_rows` | Integer count for drift check (when `reference_sql` is given), or a `list[dict]` of expected rows (without `reference_sql`) |
 | `expected_value` | Expected scalar value or list of row dicts when `reference_sql` is omitted (`expected_result` and `expected` accepted) |

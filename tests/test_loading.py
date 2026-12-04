@@ -303,3 +303,102 @@ def test_bad_dataset_shape(write: Write, tmp_path: Path) -> None:
     write("cases.yaml", "defaults: {owner: x}\ncases: []\n")
     with pytest.raises(ConfigError, match="may only set"):
         load_cases(["cases.yaml"], base_dir=tmp_path)
+
+
+def test_env_files_loaded_with_precedence_and_quotes(
+    write: Write, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mindzeval.loading import load_env_files, load_judge_file
+
+    monkeypatch.delenv("AGENT_TOKEN", raising=False)
+    monkeypatch.delenv("DB_PASS", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    write(
+        ".env",
+        """\
+# base file
+AGENT_TOKEN="base#secret"
+DB_PASS='single quoted'
+export OPENAI_API_KEY=sk-from-dotenv # inline comment
+""",
+    )
+    write(
+        "env.mindzeval",
+        """\
+DB_PASS=from_env_mindzeval
+OPENAI_API_KEY=sk-from-env-mindzeval
+""",
+    )
+    write(
+        ".env.mindzeval",
+        """\
+OPENAI_API_KEY="sk-from-dot-env-mindzeval"
+MULTI_LINE="line1\\nline2"
+""",
+    )
+    cfg = write(
+        "mindzeval.yaml",
+        """\
+agent:
+  type: http
+  url: https://agent.local/ask
+  headers:
+    Authorization: "Bearer ${AGENT_TOKEN}"
+database:
+  url: "postgresql://user:${DB_PASS}@localhost/db"
+datasets: cases.yaml
+judge: judge.yaml
+""",
+    )
+    write(
+        "judge.yaml",
+        """\
+provider: openai
+model: gpt-4o-mini
+api_key: ${OPENAI_API_KEY}
+""",
+    )
+    write("cases.yaml", "- {id: c1, question: q, reference_sql: SELECT 1}\n")
+
+    loaded = load_env_files(tmp_path)
+    assert loaded == {
+        "AGENT_TOKEN": "base#secret",
+        "DB_PASS": "from_env_mindzeval",
+        "OPENAI_API_KEY": "sk-from-dot-env-mindzeval",
+        "MULTI_LINE": "line1\nline2",
+    }
+
+    # Precedence: os.environ > .env.mindzeval > env.mindzeval > .env
+    monkeypatch.setenv("DB_PASS", "from_os_env")
+    project = load_project(cfg)
+    assert isinstance(project.config.agent, HttpAgentConfig)
+    assert project.config.agent.headers["Authorization"] == "Bearer base#secret"
+    assert project.config.database is not None
+    assert "from_os_env" in project.config.database.url.get_secret_value()
+    assert project.config.judge is not None
+    assert project.config.judge.api_key is not None
+    assert project.config.judge.api_key.get_secret_value() == "sk-from-dot-env-mindzeval"
+
+    # Explicit environ stays isolated and does not fall back to disk .env files
+    with pytest.raises(ConfigError, match="AGENT_TOKEN"):
+        load_config(cfg, environ={})
+    with pytest.raises(ConfigError, match="OPENAI_API_KEY"):
+        load_judge_file(tmp_path / "judge.yaml", environ={})
+
+
+@pytest.mark.parametrize(
+    ("content", "msg"),
+    [
+        ("NO_EQUALS_HERE\n", "expected KEY=VALUE"),
+        ("1BAD_NAME=abc\n", "invalid environment variable name"),
+        ('KEY="unclosed\n', "unclosed quote"),
+        ('KEY="ok" trailing\n', "unexpected text after closing quote"),
+    ],
+)
+def test_env_file_syntax_errors(write: Write, tmp_path: Path, content: str, msg: str) -> None:
+    write(".env.mindzeval", content)
+    cfg = write("mindzeval.yaml", "agent: {type: python, target: a:b}\ndatasets: c.yaml\n")
+    write("c.yaml", "- {id: a, question: q}\n")
+    with pytest.raises(ConfigError, match=msg):
+        load_config(cfg)

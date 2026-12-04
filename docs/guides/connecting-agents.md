@@ -100,6 +100,23 @@ def answer(question):
     return {"answer": output.raw, "sql": sql, "rows": rows}
 ```
 
+### LlamaIndex
+
+```python
+from llama_index.core import SQLDatabase
+from llama_index.core.query_engine import NLSQLTableQueryEngine
+
+query_engine = NLSQLTableQueryEngine(sql_database=SQLDatabase(engine))
+
+def answer(question):
+    response = query_engine.query(question)
+    metadata = getattr(response, "metadata", None) or {}
+    sql = metadata.get("sql_query")
+    return {"answer": str(response), "sql": sql, "status": "answer"}
+```
+
+If you use a LlamaIndex workflow or `FunctionAgent` with a custom SQL tool instead of `NLSQLTableQueryEngine`, pass `history` and return `sql` (and optionally `rows`, `status`, `reason`) from your workflow state or tool call arguments.
+
 ### Reporting clarifications and refusals
 
 Behaviour scoring needs `status`. Your agent usually knows when it asked a question or declined; return it:

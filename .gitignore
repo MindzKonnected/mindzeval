@@ -18,6 +18,8 @@ htmlcov/
 mindzeval-results/
 .env
 .env.*
+env.mindzeval
+uv.lock
 
 # Editors / OS
 .vscode/

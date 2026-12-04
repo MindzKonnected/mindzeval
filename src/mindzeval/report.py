@@ -79,6 +79,65 @@ def summarise(results: list[TurnResult]) -> dict[str, Any]:
     safety_checked = [r for r in results if r.safety is not None and r.safety.checked]
     violations = Counter(v.check for r in safety_checked if r.safety for v in r.safety.violations)
 
+    all_judge = [j for r in results for j in r.judge]
+    rubric_judge = [j for j in all_judge if getattr(j, "kind", "rubric") != "diagnostic"]
+    judge_checked = [j for j in rubric_judge if j.passed is not None]
+    judge_passed = [j for j in judge_checked if j.passed]
+    judge_gating_checked = [j for j in judge_checked if j.gating]
+    judge_gating_passed = [j for j in judge_gating_checked if j.passed]
+    judge_diagnostic_classified = sum(
+        1
+        for j in all_judge
+        if getattr(j, "kind", "rubric") == "diagnostic" and j.skipped_reason is None
+    )
+    judge_all_groups: dict[str, list[Any]] = defaultdict(list)
+    for j in all_judge:
+        judge_all_groups[j.name].append(j)
+    judge_by_metric: dict[str, dict[str, Any]] = {}
+    for name, items in sorted(judge_all_groups.items()):
+        kind = next((getattr(item, "kind", "rubric") for item in items), "rubric")
+        in_tok = sum(item.usage.input_tokens or 0 for item in items if item.usage)
+        out_tok = sum(item.usage.output_tokens or 0 for item in items if item.usage)
+        metric_cost = round(sum(item.usage.cost_usd or 0 for item in items if item.usage), 4)
+        base_entry: dict[str, Any] = {
+            "kind": kind,
+            "skipped": sum(1 for item in items if item.skipped_reason),
+            "scale": [items[0].scale_min, items[0].scale_max] if items else None,
+            "gating": any(item.gating for item in items),
+            "criteria": next((item.criteria for item in items if item.criteria), ""),
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": in_tok + out_tok,
+            "llm_calls": sum(item.usage.llm_calls for item in items if item.usage),
+            "cost_usd": metric_cost or None,
+        }
+        if kind == "diagnostic":
+            evaluated = [item for item in items if item.skipped_reason is None]
+            labels = dict(Counter((item.label or "unlabeled") for item in evaluated).most_common())
+            judge_by_metric[name] = {
+                **base_entry,
+                "total": len(evaluated),
+                "passed": 0,
+                "failed": 0,
+                "pass_rate": None,
+                "mean_score": None,
+                "mean_raw_score": None,
+                "labels": labels,
+            }
+        else:
+            evaluated = [item for item in items if item.passed is not None]
+            passed_cnt = sum(1 for item in evaluated if item.passed)
+            judge_by_metric[name] = {
+                **base_entry,
+                "total": len(evaluated),
+                "passed": passed_cnt,
+                "failed": len(evaluated) - passed_cnt,
+                "pass_rate": _rate(passed_cnt, len(evaluated)),
+                "mean_score": _mean(item.score for item in evaluated),
+                "mean_raw_score": _mean(item.raw_score for item in evaluated),
+            }
+    judge_usages = [j.usage for j in all_judge if j.usage is not None]
+
     latencies = [r.latency_ms for r in results if r.latency_ms]
     usage = [
         r.response.usage for r in results if r.response is not None and r.response.usage is not None
@@ -120,6 +179,7 @@ def summarise(results: list[TurnResult]) -> dict[str, Any]:
                 len(uncapped),
             ),
             "behavior_accuracy": _rate(len(behavior_ok), len(behavior)),
+            "judge_pass_rate": _rate(len(judge_passed), len(judge_checked)),
             "precision": _mean(c.precision for c in comparisons),
             "recall": _mean(c.recall for c in comparisons),
             "f1": _mean(c.f1 for c in comparisons),
@@ -146,6 +206,21 @@ def summarise(results: list[TurnResult]) -> dict[str, Any]:
                 1 for r in safety_checked if r.safety and not r.safety.passed
             ),
             "violations": dict(violations),
+        },
+        "judge": {
+            "checked": len(judge_checked),
+            "passed": len(judge_passed),
+            "gating_checked": len(judge_gating_checked),
+            "gating_passed": len(judge_gating_passed),
+            "gating_pass_rate": _rate(len(judge_gating_passed), len(judge_gating_checked)),
+            "diagnostic_classified": judge_diagnostic_classified,
+            "skipped": sum(1 for j in all_judge if j.skipped_reason),
+            "budget_skipped_gating": sum(1 for j in all_judge if j.skipped_by_budget and j.gating),
+            "by_metric": judge_by_metric,
+            "llm_calls": sum(u.llm_calls for u in judge_usages),
+            "input_tokens": sum(u.input_tokens or 0 for u in judge_usages) or None,
+            "output_tokens": sum(u.output_tokens or 0 for u in judge_usages) or None,
+            "cost_usd": round(sum(u.cost_usd or 0 for u in judge_usages), 4) or None,
         },
         "by_category": slice_by("category"),
         "by_difficulty": slice_by("difficulty"),
@@ -211,7 +286,13 @@ def check_thresholds(run: RunResult, thresholds: Thresholds) -> list[str]:
     for label, results in groups.items():
         summary = summarise(results)
         prefix = f"[{label}] " if len(groups) > 1 else ""
-        for metric in ("execution_accuracy", "uncapped_accuracy", "behavior_accuracy", "pass_rate"):
+        for metric in (
+            "execution_accuracy",
+            "uncapped_accuracy",
+            "behavior_accuracy",
+            "judge_pass_rate",
+            "pass_rate",
+        ):
             minimum = getattr(thresholds, metric)
             value = summary["headline"][metric]
             if minimum is not None and value is not None and value < minimum:
@@ -223,6 +304,13 @@ def check_thresholds(run: RunResult, thresholds: Thresholds) -> list[str]:
             failures.append(
                 f"{prefix}{problems} evaluator error(s) or blocked turn(s); "
                 f"the limit is {thresholds.max_evaluator_errors}"
+            )
+        judge_cfg = run.config.judge if run.config is not None else None
+        budget_skipped_gating = summary["judge"].get("budget_skipped_gating", 0)
+        if judge_cfg is not None and judge_cfg.fail_on_budget_skip and budget_skipped_gating > 0:
+            failures.append(
+                f"{prefix}{budget_skipped_gating} gating judge check(s) skipped by "
+                "max_calls budget (fail_on_budget_skip=true)"
             )
     return failures
 
@@ -247,7 +335,7 @@ CSV_COLUMNS = [
     "set_match", "ordered_match", "missing_n", "extra_n", "missing_examples", "extra_examples",
     "rows_source", "truncated", "truncated_subset",
     "uncapped_status", "uncapped_correct", "uncapped_precision", "uncapped_recall",
-    "sql_error", "behavior_checks", "safety_violations", "custom_checks",
+    "sql_error", "behavior_checks", "safety_violations", "judge_checks", "custom_checks",
     "validation", "evaluator_errors", "error_kind",
     "attempts", "latency_ms", "input_tokens", "output_tokens", "cost_usd",
     "answer", "sql", "reference_sql",
@@ -322,6 +410,25 @@ def turn_row(r: TurnResult) -> dict[str, Any]:
         ),
         "safety_violations": " ; ".join(
             f"{v.check}: {v.detail}" for v in (r.safety.violations if r.safety else [])
+        ),
+        "judge_checks": " ; ".join(
+            (
+                f"{j.name}=skipped ({j.skipped_reason})"
+                if j.skipped_reason
+                else (
+                    f"{j.name}=classified{f' [{j.label}]' if j.label else ''}"
+                    f"{f': {_one_line(j.reason)}' if j.reason else ''}"
+                    if getattr(j, "kind", "rubric") == "diagnostic"
+                    else (
+                        f"{j.name}={'pass' if j.passed else 'fail'}"
+                        f"{' [advisory]' if not j.gating else ''}"
+                        f" ({j.score:.2f}/{j.threshold:.2f})"
+                        f"{f' [{j.label}]' if j.label else ''}"
+                        f"{f': {_one_line(j.reason)}' if j.reason else ''}"
+                    )
+                )
+            )
+            for j in r.judge
         ),
         "custom_checks": " ; ".join(
             f"{x.name}={'pass' if x.passed else 'fail'}{f' ({x.reason})' if x.reason else ''}"
@@ -415,6 +522,48 @@ def format_summary(rollup: dict[str, Any]) -> str:
         lines.append(
             f"  safety               {s['turns_with_violations']} turn(s) with violations {s['violations'] or ''}"
         )
+    j = rollup.get("judge", {})
+    if j.get("checked") or j.get("by_metric"):
+        j_tok = (j.get("input_tokens") or 0) + (j.get("output_tokens") or 0)
+        tok_note = f", {j_tok} tok" if j_tok else ""
+        gating_note = (
+            f", gating {j['gating_passed']}/{j['gating_checked']}"
+            if j.get("gating_checked") and j["gating_checked"] != j.get("checked")
+            else ""
+        )
+        diag_note = (
+            f", {j['diagnostic_classified']} diagnostic" if j.get("diagnostic_classified") else ""
+        )
+        lines.append(
+            f"  judge pass rate      {_pct(h.get('judge_pass_rate'))}   "
+            f"({j['passed']}/{j['checked']} checks{gating_note}{diag_note}{tok_note})"
+        )
+        if j.get("budget_skipped_gating"):
+            lines.append(
+                f"  warning: {j['budget_skipped_gating']} gating judge check(s) skipped by max_calls budget; pass rate covers evaluated subset only"
+            )
+        if j.get("by_metric"):
+            lines += ["", "AI JUDGE BY METRIC"]
+            for m_name, m_data in j["by_metric"].items():
+                m_tok = m_data.get("total_tokens") or 0
+                m_tok_txt = f"  {m_tok:,} tok" if m_tok else ""
+                m_skip = f"  ({m_data['skipped']} skipped)" if m_data.get("skipped") else ""
+                if m_data.get("kind") == "diagnostic":
+                    labels_map = m_data.get("labels") or {}
+                    lbl_txt = (
+                        "  [" + ", ".join(f"{k}={v}" for k, v in labels_map.items()) + "]"
+                        if labels_map
+                        else ""
+                    )
+                    lines.append(
+                        f"  {m_name:22s} {m_data['total']:3d} classified  [diagnostic]{m_skip}{lbl_txt}{m_tok_txt}"
+                    )
+                else:
+                    role_txt = "gating" if m_data.get("gating", True) else "advisory"
+                    lines.append(
+                        f"  {m_name:22s} {m_data['passed']:3d}/{m_data['total']:<3d} "
+                        f"{_pct(m_data['pass_rate']):>6s}  [{role_txt}]{m_skip}{m_tok_txt}"
+                    )
 
     for title, key in (
         ("BY CATEGORY", "by_category"),
@@ -433,9 +582,14 @@ def format_summary(rollup: dict[str, Any]) -> str:
     if "matrix" in rollup:
         lines += ["", "MATRIX"]
         for label, headline in rollup["matrix"]["combinations"].items():
+            judge_bit = (
+                f"  judge {_pct(headline['judge_pass_rate'])}"
+                if headline.get("judge_pass_rate") is not None
+                else ""
+            )
             lines.append(
                 f"  {label:30s} pass {_pct(headline['pass_rate'])}  exec {_pct(headline['execution_accuracy'])}"
-                f"  behavior {_pct(headline['behavior_accuracy'])}"
+                f"  behavior {_pct(headline['behavior_accuracy'])}{judge_bit}"
             )
         lines.append(
             f"  {len(rollup['matrix']['differing_turns'])} turn(s) differ between combinations"
@@ -616,6 +770,383 @@ def _render_markdown(text: str) -> str:
     return "".join(html_parts)
 
 
+def _format_judge_tokens(usage: Any | None) -> str:
+    if usage is None:
+        return ""
+    in_tok = usage.input_tokens or 0
+    out_tok = usage.output_tokens or 0
+    total_tok = in_tok + out_tok
+    parts: list[str] = []
+    if total_tok > 0:
+        parts.append(f"{total_tok:,} tok ({in_tok:,} in / {out_tok:,} out)")
+    elif getattr(usage, "llm_calls", None) == 0:
+        parts.append("cached · 0 tok")
+    if getattr(usage, "cost_usd", None):
+        parts.append(f"${usage.cost_usd:.4f}")
+    return " · ".join(parts)
+
+
+def _turn_judge_finding_kind(r: TurnResult) -> str | None:
+    """Return finding kind when Judge surfaced a catch, advisory warning, or failure note."""
+    if r.cause == "judge_check_failed":
+        return "hidden_catch"
+    if r.verdict is Verdict.FAIL and any(
+        j.skipped_reason is None
+        and (getattr(j, "kind", "rubric") == "diagnostic" or j.passed is False or not j.gating)
+        for j in r.judge
+    ):
+        return "failure_diagnosis"
+    if any(
+        j.skipped_reason is None
+        and getattr(j, "kind", "rubric") != "diagnostic"
+        and not j.gating
+        and j.passed is False
+        for j in r.judge
+    ):
+        return "advisory_warning"
+    return None
+
+
+def _render_judge_summary_section(
+    judge_summary: dict[str, Any],
+    results: list[TurnResult],
+) -> str:
+    by_metric = judge_summary.get("by_metric") or {}
+    if not by_metric:
+        return ""
+    esc = html.escape
+    total_in = judge_summary.get("input_tokens") or 0
+    total_out = judge_summary.get("output_tokens") or 0
+    total_tok = total_in + total_out
+    total_calls = judge_summary.get("llm_calls") or 0
+    cost = judge_summary.get("cost_usd")
+
+    meta_bits = []
+    if judge_summary.get("checked"):
+        meta_bits.append(f"{judge_summary['checked']} rubric checks")
+    if judge_summary.get("diagnostic_classified"):
+        meta_bits.append(f"{judge_summary['diagnostic_classified']} diagnostic")
+    if judge_summary.get("skipped"):
+        meta_bits.append(f"{judge_summary['skipped']} skipped")
+    if total_calls:
+        meta_bits.append(f"{total_calls} calls")
+    if total_tok:
+        meta_bits.append(f"{total_tok:,} tok ({total_in:,} in / {total_out:,} out)")
+    if cost:
+        meta_bits.append(f"${cost:.4f}")
+    meta_line = f'<span class="judge-meta-line">{" &middot; ".join(meta_bits)}</span>'
+
+    # Actionable highlights: where AI Judge added signal SQL alone could not provide
+    finding_items: list[str] = []
+    for r in results:
+        kind = _turn_judge_finding_kind(r)
+        if not kind:
+            continue
+        evaluated = [j for j in r.judge if j.skipped_reason is None]
+        if kind == "hidden_catch":
+            hits = [j for j in evaluated if j.gating and j.passed is False]
+            if not hits:
+                continue
+            tag = '<span class="j-tag j-tag-fail">Caught beyond SQL</span>'
+            metric_lbl = ", ".join(h.name for h in hits)
+            detail = " ; ".join(h.reason or f"{h.name} below threshold" for h in hits)
+        elif kind == "advisory_warning":
+            hits = [
+                j
+                for j in evaluated
+                if getattr(j, "kind", "rubric") != "diagnostic"
+                and not j.gating
+                and j.passed is False
+            ]
+            if not hits:
+                continue
+            tag = '<span class="j-tag j-tag-warn">Advisory Warning</span>'
+            metric_lbl = ", ".join(h.name for h in hits)
+            detail = " ; ".join(h.reason or f"{h.name} below threshold" for h in hits)
+        else:
+            hit = (
+                next(
+                    (j for j in evaluated if getattr(j, "kind", "rubric") == "diagnostic"),
+                    None,
+                )
+                or next((j for j in evaluated if not j.gating), None)
+                or next((j for j in evaluated if j.passed is False), None)
+            )
+            if hit is None:
+                continue
+            lbl_txt = f" ({hit.label})" if hit.label else ""
+            tag = f'<span class="j-tag j-tag-note">SQL Failure Note{esc(lbl_txt)}</span>'
+            detail = hit.reason or r.reason
+            metric_lbl = hit.name
+        turn_label = f"{r.case_id}#{r.turn}"
+        finding_items.append(
+            f'<button type="button" class="judge-finding-row" onclick="inspectTurn(\'{esc(r.case_id)}\', {r.turn})">'
+            f'  <span class="judge-finding-id">{esc(turn_label)}</span>'
+            f"  {tag}"
+            f'  <span class="judge-finding-metric">{esc(metric_lbl)}</span>'
+            f'  <span class="judge-finding-text">{esc(detail)}</span>'
+            f'  <span class="judge-finding-go">Inspect &rarr;</span>'
+            f"</button>"
+        )
+
+    highlights_html = (
+        f'<div class="judge-findings-box">'
+        f'  <div class="judge-findings-head">'
+        f'    <span class="judge-findings-title">Actionable Judge Findings ({len(finding_items)})</span>'
+        f'    <span class="muted" style="font-size:.78rem">Issues SQL passed over, advisory warnings, or failure diagnoses</span>'
+        f"  </div>"
+        f'  <div class="judge-findings-list">{"".join(finding_items)}</div>'
+        f"</div>"
+        if finding_items
+        else '<div class="judge-quiet-note">No extra issues or failure notes flagged beyond deterministic checks.</div>'
+    )
+    budget_skipped_gating = judge_summary.get("budget_skipped_gating") or 0
+    budget_warning_html = (
+        f'<div class="judge-budget-warn">'
+        f"Warning: {budget_skipped_gating} gating judge check(s) skipped because "
+        f"<code>max_calls</code> budget was reached; <code>judge_pass_rate</code> reflects only the evaluated subset."
+        f"</div>"
+        if budget_skipped_gating
+        else ""
+    )
+
+    rows_html: list[str] = []
+    for name, m in by_metric.items():
+        total = m.get("total", 0)
+        passed = m.get("passed", 0)
+        skipped = m.get("skipped", 0)
+        rate = m.get("pass_rate")
+        gating = m.get("gating", True)
+        m_kind = m.get("kind", "rubric")
+        role_txt = "Diagnostic" if m_kind == "diagnostic" else ("Gating" if gating else "Advisory")
+        criteria = m.get("criteria") or ""
+        criteria_html = (
+            f'<div class="judge-table-criteria" title="{esc(criteria)}">{esc(criteria)}</div>'
+            if criteria
+            else ""
+        )
+        skip_note = f' <span class="muted">({skipped} skipped)</span>' if skipped else ""
+        if m_kind == "diagnostic":
+            bar_html = (
+                f'<span class="judge-summary-stat"><strong>{total}</strong> classified{skip_note}</span>'
+                if total > 0
+                else (
+                    f'<span class="muted">Skipped ({skipped})</span>'
+                    if skipped
+                    else '<span class="muted">Not evaluated</span>'
+                )
+            )
+            labels_map = m.get("labels") or {}
+            if labels_map:
+                lbl_pills = "".join(
+                    f'<span class="j-label-pill">{esc(str(lbl))}: <strong>{cnt}</strong></span>'
+                    for lbl, cnt in labels_map.items()
+                )
+                avg_html = f'<div class="j-label-pills">{lbl_pills}</div>'
+            else:
+                avg_html = '<span class="muted">&mdash;</span>'
+        else:
+            if total > 0 and rate is not None:
+                color_cls = "pass" if rate >= 0.8 else ("warn" if rate >= 0.5 else "fail")
+                pct_w = round(rate * 100)
+                bar_html = (
+                    f'<div class="judge-summary-bar-wrap">'
+                    f'<div class="slice-bar-track"><div class="slice-bar-fill fill-{color_cls}" style="width: {pct_w}%"></div></div>'
+                    f'<span class="judge-summary-stat">{passed}/{total} ({_pct(rate)}){skip_note}</span>'
+                    f"</div>"
+                )
+            else:
+                bar_html = (
+                    f'<span class="muted">Skipped ({skipped})</span>'
+                    if skipped
+                    else '<span class="muted">Not evaluated</span>'
+                )
+
+            mean_raw = m.get("mean_raw_score")
+            mean_norm = m.get("mean_score")
+            scale = m.get("scale") or [1.0, 5.0]
+            if mean_raw is not None:
+                avg_html = f'{mean_raw:.1f} <span class="muted">/ {scale[1]:.1f}</span>' + (
+                    f' <span class="muted">({mean_norm * 100:.0f}%)</span>'
+                    if mean_norm is not None
+                    else ""
+                )
+            else:
+                avg_html = '<span class="muted">&mdash;</span>'
+
+        m_tok = m.get("total_tokens") or 0
+        m_in = m.get("input_tokens") or 0
+        m_out = m.get("output_tokens") or 0
+        m_calls = m.get("llm_calls") or 0
+        m_cost = m.get("cost_usd")
+        cost_bit = f" &middot; ${m_cost:.4f}" if m_cost else ""
+        if m_tok > 0:
+            tok_html = (
+                f'{m_tok:,} <span class="muted">tok ({m_in:,} / {m_out:,})</span>'
+                f'<div class="muted" style="font-size:.74rem">{m_calls} call(s){cost_bit}</div>'
+            )
+        elif m_calls:
+            tok_html = f'<span class="muted">{m_calls} call(s)</span>'
+        else:
+            tok_html = '<span class="muted">&mdash;</span>'
+
+        rows_html.append(
+            f"<tr>"
+            f'<td><div class="judge-table-metric"><strong>{esc(name)}</strong>'
+            f'<span class="j-role-text">{role_txt}</span></div>{criteria_html}</td>'
+            f"<td>{bar_html}</td>"
+            f"<td>{avg_html}</td>"
+            f"<td>{tok_html}</td>"
+            f"</tr>"
+        )
+
+    return f"""
+    <div class="section-card judge-summary-card">
+      <div class="judge-summary-head">
+        <h3 class="section-title" style="margin-bottom:0">AI Judge Breakdown by Metric</h3>
+        {meta_line}
+      </div>
+      {budget_warning_html}
+      {highlights_html}
+      <div class="table-wrap">
+        <table class="data-table judge-summary-table">
+          <thead>
+            <tr>
+              <th>Metric &amp; Rubric</th>
+              <th>Pass Rate / Coverage</th>
+              <th>Avg Score / Labels</th>
+              <th>Tokens &amp; Calls</th>
+            </tr>
+          </thead>
+          <tbody>{"".join(rows_html)}</tbody>
+        </table>
+      </div>
+    </div>
+    """
+
+
+def _render_turn_judge_panel(judge_scores: list[Any]) -> str:
+    if not judge_scores:
+        return ""
+    esc = html.escape
+    evaluated = [j for j in judge_scores if j.skipped_reason is None]
+    skipped = [j for j in judge_scores if j.skipped_reason is not None]
+    rubric_eval = [j for j in evaluated if getattr(j, "kind", "rubric") != "diagnostic"]
+    diag_eval = [j for j in evaluated if getattr(j, "kind", "rubric") == "diagnostic"]
+    passed = [j for j in rubric_eval if j.passed]
+    turn_in = sum(j.usage.input_tokens or 0 for j in evaluated if j.usage)
+    turn_out = sum(j.usage.output_tokens or 0 for j in evaluated if j.usage)
+    turn_tok = turn_in + turn_out
+
+    head_bits = [f"{len(passed)}/{len(rubric_eval)} passed"] if rubric_eval else []
+    if diag_eval:
+        head_bits.append(f"{len(diag_eval)} diagnostic")
+    if skipped:
+        head_bits.append(f"{len(skipped)} skipped")
+    if turn_tok:
+        head_bits.append(f"{turn_tok:,} tok")
+    summary_txt = " &middot; ".join(head_bits)
+    summary_pill = f'<span class="judge-meta-line">{summary_txt}</span>' if summary_txt else ""
+
+    items_html: list[str] = []
+    for j in evaluated:
+        is_diag = getattr(j, "kind", "rubric") == "diagnostic"
+        role_txt = "Diagnostic" if is_diag else ("Gating" if j.gating else "Advisory")
+        if is_diag:
+            status_pill = '<span class="j-tag j-tag-note">CLASSIFIED</span>'
+            label_txt = f'<span class="j-label-pill">{esc(j.label)}</span>' if j.label else ""
+            card_state_cls = "judge-card-neutral"
+            score_row_html = ""
+        else:
+            j_cls = "pass" if j.passed else "fail"
+            j_badge = "PASS" if j.passed else "FAIL"
+            status_pill = (
+                f'<span class="j-tag j-tag-{j_cls}">{j_badge}</span>'
+                if j.gating or not j.passed
+                else '<span class="j-tag j-tag-note">NOTE</span>'
+            )
+            label_txt = f'<span class="j-role-text">{esc(j.label)}</span>' if j.label else ""
+            pct = round((j.score or 0.0) * 100)
+            thr_pct = round(j.threshold * 100)
+            raw_txt = f"{j.raw_score:.1f}" if j.raw_score is not None else "n/a"
+            scale_txt = f"{j.scale_max:.1f}"
+            norm_txt = f"{j.score:.2f}" if j.score is not None else "n/a"
+            card_state_cls = (
+                "judge-card-fail" if not j.passed and j.gating else "judge-card-neutral"
+            )
+            score_row_html = (
+                f'  <div class="judge-score-row">'
+                f'    <div class="judge-score-nums"><strong>{raw_txt} / {scale_txt}</strong> '
+                f'<span class="muted">({norm_txt} &middot; min {j.threshold:.2f})</span></div>'
+                f'    <div class="judge-score-track" title="Threshold {thr_pct}%">'
+                f'      <div class="judge-score-fill fill-{j_cls}" style="width: {pct}%"></div>'
+                f'      <div class="judge-threshold-mark" style="left: {thr_pct}%"></div>'
+                f"    </div>"
+                f"  </div>"
+            )
+
+        meta_parts: list[str] = []
+        if j.provider or j.model:
+            meta_parts.append(f"{j.provider}/{j.model}")
+        if j.latency_ms:
+            meta_parts.append(f"{round(j.latency_ms)}ms")
+        tok_text = _format_judge_tokens(j.usage)
+        if tok_text:
+            meta_parts.append(tok_text)
+        meta_html = (
+            f'<span class="judge-meta-line">{esc(" · ".join(meta_parts))}</span>'
+            if meta_parts
+            else ""
+        )
+
+        criteria_html = (
+            f'<div class="judge-criteria"><span class="judge-field-lbl">Criteria:</span> {esc(j.criteria)}</div>'
+            if j.criteria
+            else ""
+        )
+        reason_html = (
+            f'<div class="judge-reason">{esc(j.reason)}</div>'
+            if j.reason
+            else '<div class="judge-reason muted">No reasoning provided.</div>'
+        )
+
+        items_html.append(
+            f'<div class="judge-metric-card {card_state_cls}">'
+            f'  <div class="judge-metric-top">'
+            f'    <div class="judge-metric-left">'
+            f'      <span class="judge-metric-name">{esc(j.name)}</span>'
+            f'      <span class="j-role-text">{role_txt}</span>'
+            f"      {status_pill}"
+            f"      {label_txt}"
+            f"    </div>"
+            f'    <div class="judge-metric-right">{meta_html}</div>'
+            f"  </div>"
+            f"  {criteria_html}"
+            f"  {score_row_html}"
+            f"  {reason_html}"
+            f"</div>"
+        )
+
+    skipped_footer = ""
+    if skipped:
+        skip_chips = "".join(
+            f'<span class="judge-skipped-chip"><strong>{esc(j.name)}</strong>: {esc(j.skipped_reason)}</span>'
+            for j in skipped
+        )
+        skipped_footer = f'<div class="judge-skipped-footer"><span class="muted">Skipped:</span> {skip_chips}</div>'
+
+    return f"""
+    <div class="judge-panel">
+      <div class="judge-panel-header">
+        <div class="judge-panel-title">AI Judge Evaluation</div>
+        {summary_pill}
+      </div>
+      {f'<div class="judge-metric-list">{"".join(items_html)}</div>' if items_html else ""}
+      {skipped_footer}
+    </div>
+    """
+
+
 def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
     """Render a comprehensive, self-contained interactive mini-dashboard."""
     esc = html.escape
@@ -638,6 +1169,41 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
     cost_sub = f" &middot; ${cost_val:.4f}" if cost_val is not None and cost_val > 0 else ""
     tokens_sub = f" &middot; {total_tokens:,} tok" if total_tokens else ""
     p95_sub = f"{c['p95_latency_ms'] or 0}ms" if c.get("p95_latency_ms") is not None else "0ms"
+
+    j_summary = rollup.get("judge", {})
+    judge_kpi_card = ""
+    if j_summary.get("checked") or j_summary.get("diagnostic_classified"):
+        j_tokens = (j_summary.get("input_tokens") or 0) + (j_summary.get("output_tokens") or 0)
+        j_tok_sub = f" &middot; {j_tokens:,} tok" if j_tokens else ""
+        j_rate = h.get("judge_pass_rate")
+        if j_summary.get("checked"):
+            g_chk = j_summary.get("gating_checked") or 0
+            g_pass = j_summary.get("gating_passed") or 0
+            gating_bit = (
+                f" ({g_pass}/{g_chk} gating)" if g_chk and g_chk != j_summary["checked"] else ""
+            )
+            diag_bit = (
+                f" &middot; {j_summary['diagnostic_classified']} diagnostic"
+                if j_summary.get("diagnostic_classified")
+                else ""
+            )
+            j_val_html = (
+                f'<div class="kpi-val {"val-pass" if (j_rate or 0) >= 0.8 else "val-fail"}">'
+                f"{_pct(j_rate)}</div>"
+            )
+            j_sub_txt = f"{j_summary['passed']} of {j_summary['checked']} rubrics passed{gating_bit}{diag_bit}{j_tok_sub}"
+            j_bar_html = f'<div class="kpi-bar"><div class="kpi-bar-fill" style="width: {round((j_rate or 0) * 100)}%"></div></div>'
+        else:
+            j_val_html = f'<div class="kpi-val">{j_summary["diagnostic_classified"]}</div>'
+            j_sub_txt = f"diagnostic classifications{j_tok_sub}"
+            j_bar_html = ""
+        judge_kpi_card = f"""
+      <div class="kpi-card">
+        <div class="kpi-label">AI Judge Pass Rate <button type="button" class="metric-info-btn" onclick="openMetricsModal(event, 'judge')" title="How AI Judge scores and diagnostic labels work">i</button></div>
+        {j_val_html}
+        <div class="kpi-sub">{j_sub_txt}</div>
+        {j_bar_html}
+      </div>"""
 
     kpi_cards = f"""
     <div class="kpi-grid">
@@ -664,6 +1230,7 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
         <div class="kpi-val">{_pct(h["behavior_accuracy"])}</div>
         <div class="kpi-sub">{b["correct"]} of {b["checked"]} behavior checks passed</div>
       </div>
+      {judge_kpi_card}
       <div class="kpi-card">
         <div class="kpi-label">Precision / Recall / F1 <button type="button" class="metric-info-btn" onclick="openMetricsModal(event, 'f1')" title="What are Precision, Recall & F1 and how are they calculated?">i</button></div>
         <div class="kpi-val">{_pct(h["f1"])} <span class="kpi-unit">F1</span></div>
@@ -720,24 +1287,39 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
         </div>
         """
 
+    # AI Judge breakdown section
+    judge_summary_section = _render_judge_summary_section(j_summary, run.results)
+    judge_findings_count = sum(1 for r in run.results if _turn_judge_finding_kind(r) is not None)
+
     # Matrix section if multiple combinations
     matrix_section = ""
     if "matrix" in rollup and len(run.combos) > 1:
+        has_matrix_judge = any(
+            hl.get("judge_pass_rate") is not None
+            for hl in rollup["matrix"]["combinations"].values()
+        )
         matrix_rows = []
         for combo_label, headline in rollup["matrix"]["combinations"].items():
+            judge_cell = (
+                f"<td>{_pct(headline['judge_pass_rate']) if headline.get('judge_pass_rate') is not None else '&mdash;'}</td>"
+                if has_matrix_judge
+                else ""
+            )
             matrix_rows.append(
                 f"<tr><td><strong>{esc(combo_label)}</strong></td>"
                 f"<td>{_pct(headline['pass_rate'])}</td>"
                 f"<td>{_pct(headline['execution_accuracy'])}</td>"
                 f"<td>{_pct(headline['behavior_accuracy'])}</td>"
+                f"{judge_cell}"
                 f"<td>{_pct(headline['f1'])}</td></tr>"
             )
+        judge_th = "<th>Judge Pass</th>" if has_matrix_judge else ""
         matrix_section = f"""
         <div class="section-card">
           <h3 class="section-title">Matrix Combinations Side-by-Side</h3>
           <div class="table-wrap">
             <table class="data-table">
-              <thead><tr><th>Combination</th><th>Pass Rate</th><th>Exec Accuracy</th><th>Behavior Accuracy</th><th>F1</th></tr></thead>
+              <thead><tr><th>Combination</th><th>Pass Rate</th><th>Exec Accuracy</th><th>Behavior Accuracy</th>{judge_th}<th>F1</th></tr></thead>
               <tbody>{"".join(matrix_rows)}</tbody>
             </table>
           </div>
@@ -759,11 +1341,14 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
         uncapped_comp = e_score.uncapped if e_score else None
 
         # Search index content
+        judge_search = " ".join(
+            f"{j.name} {j.reason} {j.label or ''} {j.criteria}" for j in r.judge
+        )
         search_terms = (
             f"{r.case_id} {r.turn} {r.question} {' '.join(r.tags)} {r.category or ''} "
             f"{r.difficulty or ''} {r.compare} {r.verdict} {r.cause or ''} {r.reason} "
             f"{resp.sql if resp and resp.sql else ''} {r.reference_sql or ''} "
-            f"{resp.answer if resp and resp.answer else ''}"
+            f"{resp.answer if resp and resp.answer else ''} {judge_search}"
         ).lower()
 
         # Verdict classes
@@ -991,6 +1576,8 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
                 f'<div class="audit-item audit-warning"><span class="audit-name">Validation:</span> {findings_text}</div>'
             )
 
+        judge_panel_html = _render_turn_judge_panel(r.judge)
+
         audit_html = (
             f'<div class="audit-box"><div class="audit-header"><strong>Audits & Behavioral Verification:</strong></div>{"".join(audit_items)}</div>'
             if audit_items
@@ -1012,8 +1599,9 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
             else '<span style="color: var(--text-dim); font-style: italic;">-- No reference SQL provided (scored against static expected result)</span>'
         )
 
+        has_j_finding = "1" if _turn_judge_finding_kind(r) is not None else "0"
         card_html = f"""
-        <div class="turn-card status-{v_class}" data-verdict="{r.verdict}" data-category="{esc(r.category or "")}" data-combo="{esc(r.combo_label)}" data-search="{esc(search_terms)}">
+        <div class="turn-card status-{v_class}" data-case-id="{esc(r.case_id)}" data-turn="{r.turn}" data-verdict="{r.verdict}" data-judge-finding="{has_j_finding}" data-category="{esc(r.category or "")}" data-combo="{esc(r.combo_label)}" data-search="{esc(search_terms)}">
           <div class="turn-header" onclick="toggleCard(this.parentElement)">
             <div class="turn-header-left">
               <span class="badge badge-verdict badge-{v_class}">{r.verdict}</span>
@@ -1083,6 +1671,7 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
             {uncapped_block}
             {diff_html}
             {answer_html}
+            {judge_panel_html}
             {audit_html}
           </div>
         </div>
@@ -1807,6 +2396,149 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
     .audit-name { color: var(--text-dim); font-weight: 600; }
     .audit-warning { color: #f59e0b; }
 
+    /* AI Judge Summary Breakdown */
+    .judge-summary-card { margin-bottom: 1.5rem; }
+    .judge-summary-head {
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: .75rem; margin-bottom: .9rem;
+    }
+    .judge-summary-pills { display: flex; flex-wrap: wrap; gap: .45rem; }
+    .judge-summary-table td { vertical-align: middle; }
+    .judge-table-metric { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+    .judge-table-criteria {
+      font-size: .76rem; color: var(--text-dim); margin-top: .2rem;
+      max-width: 460px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .judge-summary-bar-wrap { display: flex; align-items: center; gap: .6rem; min-width: 190px; }
+    .judge-summary-stat { font-size: .8rem; color: var(--text-muted); white-space: nowrap; }
+    .judge-summary-stat strong { color: var(--text); }
+    .judge-meta-line { font-size: .78rem; color: var(--text-dim); font-weight: 500; }
+    .j-role-text {
+      font-size: .72rem; font-weight: 500; color: var(--text-dim);
+      padding: .05rem .4rem; border-radius: 4px;
+      border: 1px solid var(--border); background: transparent;
+    }
+    .j-tag {
+      display: inline-flex; align-items: center; padding: .08rem .45rem;
+      border-radius: 4px; font-size: .7rem; font-weight: 600; letter-spacing: .02em;
+    }
+    .j-tag-pass { color: var(--text-muted); background: var(--bg-surface); border: 1px solid var(--border); }
+    .j-tag-fail { color: var(--fail); background: var(--fail-bg); border: 1px solid var(--fail-border); }
+    .j-tag-warn { color: var(--blocked); background: var(--blocked-bg); border: 1px solid var(--blocked-border); }
+    .j-tag-note { color: var(--text-muted); background: var(--bg-surface); border: 1px solid var(--border); }
+    .j-label-pills { display: flex; flex-wrap: wrap; gap: .35rem; }
+    .j-label-pill {
+      display: inline-flex; align-items: center; gap: .25rem;
+      padding: .08rem .45rem; border-radius: 4px;
+      font-size: .74rem; font-weight: 500; color: var(--text-muted);
+      background: var(--bg-surface-elevated); border: 1px solid var(--border);
+    }
+    .judge-findings-box {
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: .75rem .9rem;
+      margin-bottom: 1rem;
+    }
+    .judge-findings-head {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: .5rem; margin-bottom: .55rem; flex-wrap: wrap;
+    }
+    .judge-findings-title { font-size: .8rem; font-weight: 700; color: var(--text); }
+    .judge-findings-list { display: flex; flex-direction: column; gap: .4rem; }
+    .judge-finding-row {
+      width: 100%; text-align: left; cursor: pointer;
+      display: flex; align-items: center; gap: .6rem; flex-wrap: wrap;
+      background: var(--bg-surface); border: 1px solid var(--border);
+      border-radius: 6px; padding: .45rem .7rem; color: var(--text);
+      font-size: .8rem; transition: background .15s ease, border-color .15s ease;
+    }
+    .judge-finding-row:hover { background: var(--bg-surface-hover); border-color: var(--text-dim); }
+    .judge-finding-id { font-weight: 700; color: var(--text); white-space: nowrap; }
+    .judge-finding-metric { color: var(--text-muted); font-weight: 600; white-space: nowrap; }
+    .judge-finding-text {
+      color: var(--text-muted); flex: 1; min-width: 180px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .judge-finding-go { color: var(--text-dim); font-size: .75rem; font-weight: 600; margin-left: auto; }
+    .judge-quiet-note {
+      font-size: .8rem; color: var(--text-dim); margin-bottom: .9rem;
+      padding: .45rem .75rem; border-radius: 6px;
+      background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle);
+    }
+    .judge-budget-warn {
+      font-size: .8rem; color: var(--blocked); margin-bottom: .8rem;
+      padding: .5rem .75rem; border-radius: 6px;
+      background: var(--blocked-bg); border: 1px solid var(--blocked-border);
+    }
+
+    /* AI Judge Turn Evaluation Panel */
+    .judge-panel {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: .85rem 1rem;
+      margin-bottom: 1rem;
+      font-size: .83rem;
+    }
+    .judge-panel-header {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: .75rem; margin-bottom: .65rem; flex-wrap: wrap;
+    }
+    .judge-panel-title {
+      font-size: .75rem; font-weight: 700; text-transform: uppercase;
+      letter-spacing: .04em; color: var(--text-dim);
+    }
+    .judge-metric-list { display: flex; flex-direction: column; gap: .55rem; }
+    .judge-metric-card {
+      background: var(--bg-surface-elevated);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: .7rem .85rem;
+    }
+    .judge-metric-card.judge-card-fail { border-color: var(--fail-border); }
+    .judge-metric-top {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: .5rem; flex-wrap: wrap;
+    }
+    .judge-metric-left, .judge-metric-right {
+      display: flex; align-items: center; gap: .45rem; flex-wrap: wrap;
+    }
+    .judge-metric-name { font-weight: 700; color: var(--text); font-size: .85rem; }
+    .judge-criteria {
+      margin-top: .4rem; font-size: .77rem; color: var(--text-dim); line-height: 1.45;
+    }
+    .judge-field-lbl { font-weight: 600; color: var(--text-muted); }
+    .judge-score-row {
+      display: flex; align-items: center; gap: .85rem; margin-top: .5rem; flex-wrap: wrap;
+    }
+    .judge-score-nums { font-size: .79rem; color: var(--text-muted); min-width: 165px; }
+    .judge-score-nums strong { color: var(--text); }
+    .judge-score-track {
+      position: relative; flex: 1; min-width: 140px; height: 6px;
+      background: var(--bg-surface); border: 1px solid var(--border);
+      border-radius: 4px; overflow: visible;
+    }
+    .judge-score-fill { height: 100%; border-radius: 3px; opacity: .85; }
+    .judge-score-fill.fill-pass { background: var(--text-dim); }
+    .judge-score-fill.fill-fail { background: var(--fail); }
+    .judge-threshold-mark {
+      position: absolute; top: -3px; width: 2px; height: 10px;
+      background: var(--text-muted); border-radius: 1px; transform: translateX(-1px);
+    }
+    .judge-reason {
+      margin-top: .5rem; color: var(--text-muted); font-size: .82rem; line-height: 1.5;
+    }
+    .judge-skipped-footer {
+      margin-top: .55rem; padding-top: .45rem; border-top: 1px solid var(--border-subtle);
+      font-size: .76rem; color: var(--text-dim);
+      display: flex; flex-wrap: wrap; align-items: center; gap: .35rem;
+    }
+    .judge-skipped-chip {
+      padding: .08rem .45rem; border-radius: 4px;
+      background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle);
+    }
+
     .muted { color: var(--text-dim); }
 
     /* Metrics Info Buttons */
@@ -2326,7 +3058,11 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
         const combo = card.dataset.combo;
         const search = card.dataset.search;
 
-        const matchVerdict = (verdictFilter === 'ALL' || v === verdictFilter);
+        const matchVerdict = (
+          verdictFilter === 'ALL'
+          || (verdictFilter === 'JUDGE_FINDINGS' && card.dataset.judgeFinding === '1')
+          || v === verdictFilter
+        );
         const matchCat = (categoryFilter === 'all' || cat === categoryFilter);
         const matchCombo = (comboFilter === 'all' || combo === comboFilter);
         const matchQuery = (!query || search.includes(query));
@@ -2586,6 +3322,34 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
       }
     }
 
+    function inspectTurn(caseId, turnIdx) {
+      const searchInput = document.getElementById('search-input');
+      if (searchInput) searchInput.value = '';
+      const catEl = document.getElementById('cat-filter');
+      if (catEl) catEl.value = 'all';
+      const comboEl = document.getElementById('combo-filter');
+      if (comboEl) comboEl.value = 'all';
+      const allTab = document.querySelector('.filter-tab[data-verdict="ALL"]');
+      if (allTab) {
+        document.querySelectorAll('.filter-tab').forEach(b => b.classList.remove('active'));
+        allTab.classList.add('active');
+      }
+      filterTurns();
+      const idx = currentFilteredCards.findIndex(c =>
+        c.dataset.caseId === caseId && (turnIdx === undefined || Number(c.dataset.turn) === Number(turnIdx))
+      );
+      if (idx === -1) return;
+      if (pageSize !== -1) {
+        currentPage = Math.floor(idx / pageSize) + 1;
+        renderPagination(false);
+      }
+      const target = currentFilteredCards[idx];
+      if (target) {
+        target.classList.add('open');
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
+
     function resetFilters() {
       const searchInput = document.getElementById('search-input');
       if (searchInput) searchInput.value = '';
@@ -2628,7 +3392,7 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
       document.querySelectorAll('.modal-tab').forEach(t => {
         t.classList.toggle('active', t.dataset.tab === tabName);
       });
-      const sections = ['summary', 'accuracy', 'precision', 'recall', 'f1', 'latency'];
+      const sections = ['summary', 'accuracy', 'precision', 'recall', 'f1', 'judge', 'latency'];
       sections.forEach(sec => {
         const el = document.getElementById('section-' + sec);
         if (!el) return;
@@ -2676,6 +3440,7 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
         <button type="button" class="modal-tab" data-tab="precision" onclick="switchMetricsTab('precision')">✨ Precision</button>
         <button type="button" class="modal-tab" data-tab="recall" onclick="switchMetricsTab('recall')">🔍 Recall</button>
         <button type="button" class="modal-tab" data-tab="f1" onclick="switchMetricsTab('f1')">⚖️ F1 Score</button>
+        <button type="button" class="modal-tab" data-tab="judge" onclick="switchMetricsTab('judge')">🧠 AI Judge</button>
         <button type="button" class="modal-tab" data-tab="latency" onclick="switchMetricsTab('latency')">⚡ Latency &amp; Tokens</button>
       </div>
 
@@ -2716,6 +3481,12 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
                   <td>Is the answer both complete AND clean?</td>
                   <td>Perfect balance: found all answers with zero extra clutter.</td>
                   <td>Drops whenever rows are missing OR extra unwanted rows appear.</td>
+                </tr>
+                <tr>
+                  <td><strong>AI Judge</strong></td>
+                  <td>Does the written prose obey faithfulness and custom rubrics?</td>
+                  <td>All gating &amp; rubric checks met their threshold against redacted evidence.</td>
+                  <td>Hallucinated numbers, missing units/disclaimers, or off-topic replies.</td>
                 </tr>
                 <tr>
                   <td><strong>Latency &amp; Tokens</strong></td>
@@ -2865,6 +3636,29 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
           </div>
         </div>
 
+        <!-- AI JUDGE SECTION -->
+        <div class="modal-section" id="section-judge">
+          <div class="metric-explainer-card">
+            <div class="explainer-head">
+              <span class="explainer-icon">🧠</span>
+              <div>
+                <h3 class="explainer-title">AI as a Judge (Rubrics &amp; Diagnostics)</h3>
+                <span class="explainer-tagline">"Evaluating natural-language quality, faithfulness, and SQL root causes"</span>
+              </div>
+            </div>
+            <div class="explainer-body">
+              <p>
+                <strong>How scoring works:</strong> Each rubric asks a judge model to reason first inside strict JSON and assign a score on its scale (default <code>1&ndash;5</code>), normalized to <code>0.00&ndash;1.00</code> via <code>(raw - min) / (max - min)</code> and compared against <code>threshold</code> (default <code>0.70</code>).
+              </p>
+              <ul>
+                <li><strong>Gating vs. Advisory:</strong> Built-in presets (<code>faithfulness</code>, <code>answer_relevance</code>, <code>clarify_quality</code>) gate turns by default and fail with <code>judge_check_failed</code>. Custom rubrics and <code>expect.judge</code> rules default to <strong>Advisory</strong> (<code>gating: false</code>) until explicitly opted in.</li>
+                <li><strong>Diagnostic Classifiers:</strong> Metrics like <code>sql_adjudicator</code> classify why SQL failed (<code>agent_logic_error</code>, <code>gold_error</code>, <code>ambiguity</code>, <code>semantic_equivalence</code>) without affecting <code>AI Judge Pass Rate</code>.</li>
+                <li><strong>Safety &amp; Isolation:</strong> Untrusted agent/DB payloads are delimited in <code>&lt;EVIDENCE_JSON&gt;</code> with PII columns masked (when <code>redact_pii: true</code>). Provider/parse errors go to evaluator errors, never false agent failures.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
         <!-- LATENCY & TOKENS SECTION -->
         <div class="modal-section" id="section-latency">
           <div class="metric-explainer-card">
@@ -2912,6 +3706,18 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
   </div>
     """
 
+    judge_meta = m.get("judge")
+    judge_meta_pill = ""
+    if isinstance(judge_meta, dict):
+        j_prov = esc(str(judge_meta.get("provider", "")))
+        j_mod = esc(str(judge_meta.get("model", "")))
+        j_pv = esc(str(judge_meta.get("prompt_version", "")))
+        j_pii = "PII redacted" if judge_meta.get("redact_pii", True) else "PII unredacted"
+        judge_meta_pill = (
+            f'<span class="pill">🧠 Judge: <strong>{j_prov} / {j_mod}</strong>'
+            f" (v{j_pv} &middot; {j_pii})</span>"
+        )
+
     return f"""<!doctype html>
 <html lang="en" data-theme="dark">
 <head>
@@ -2940,13 +3746,26 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
   <main class="container">
     <div class="meta-ribbon">
       <div class="meta-pills">
-        <span class="pill pill-btn" onclick="copyRunId(this, '{esc(run.run_id)}')" title="Click to copy Run ID">
+        <span class="pill pill-btn" onclick="copyRunId(this, '{
+        esc(run.run_id)
+    }')" title="Click to copy Run ID">
           Run <strong>{esc(run.run_id)}</strong> 📋
         </span>
         <span class="pill">⏱️ <strong>{esc(run.started_at)}</strong></span>
-        {f'<span class="pill">⏳ <strong>{c["total_seconds"]}s</strong></span>' if c.get("total_seconds") else ""}
-        <span class="pill">🤖 Agent: <strong>{esc(str(m.get("agent_type", "python")))}</strong> ({esc(str(m.get("agent", "target")))})</span>
-        {f'<span class="pill">🌿 Commit: <strong>{esc(str(m.get("git_commit")))}</strong></span>' if m.get("git_commit") else ""}
+        {
+        f'<span class="pill">⏳ <strong>{c["total_seconds"]}s</strong></span>'
+        if c.get("total_seconds")
+        else ""
+    }
+        <span class="pill">🤖 Agent: <strong>{esc(str(m.get("agent_type", "python")))}</strong> ({
+        esc(str(m.get("agent", "target")))
+    })</span>
+        {judge_meta_pill}
+        {
+        f'<span class="pill">🌿 Commit: <strong>{esc(str(m.get("git_commit")))}</strong></span>'
+        if m.get("git_commit")
+        else ""
+    }
         <span class="pill">📦 Cases: <strong>{len(run.results)} turns</strong></span>
         <span class="pill">v{esc(str(m.get("mindzeval_version", "")))}</span>
       </div>
@@ -2973,13 +3792,16 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
       </div>
     </div>
 
+    {judge_summary_section}
     {matrix_section}
 
     <!-- Evaluated Cases & Queries Explorer -->
     <div class="explorer-header">
       <div class="explorer-title-group">
         <h2 class="explorer-title">Evaluated Queries & Cases</h2>
-        <span class="explorer-count">Showing <span id="visible-count">{len(run.results)}</span> of {len(run.results)} turns</span>
+        <span class="explorer-count">Showing <span id="visible-count">{len(run.results)}</span> of {
+        len(run.results)
+    } turns</span>
         <button type="button" class="btn-guide-pill" onclick="openMetricsModal(event)" title="Understanding Precision, Accuracy, and F1">
           <span class="metric-info-btn-inline">i</span> Metrics Guide
         </button>
@@ -2997,15 +3819,38 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
           <input type="text" id="search-input" oninput="filterTurns()" placeholder="Search questions, case IDs, SQL, tags...">
         </div>
         <div class="filter-tabs">
-          <button class="filter-tab active" data-verdict="ALL" onclick="setVerdictFilter(this)">All ({len(run.results)})</button>
-          <button class="filter-tab" data-verdict="PASS" onclick="setVerdictFilter(this)">Passed ({verdict_counts[Verdict.PASS]})</button>
-          <button class="filter-tab" data-verdict="FAIL" onclick="setVerdictFilter(this)">Failed ({verdict_counts[Verdict.FAIL]})</button>
-          {f'<button class="filter-tab" data-verdict="BLOCKED" onclick="setVerdictFilter(this)">Blocked ({verdict_counts[Verdict.BLOCKED]})</button>' if verdict_counts[Verdict.BLOCKED] else ""}
-          {f'<button class="filter-tab" data-verdict="NOT_SCORED" onclick="setVerdictFilter(this)">Not Scored ({verdict_counts[Verdict.NOT_SCORED]})</button>' if verdict_counts[Verdict.NOT_SCORED] else ""}
+          <button class="filter-tab active" data-verdict="ALL" onclick="setVerdictFilter(this)">All ({
+        len(run.results)
+    })</button>
+          <button class="filter-tab" data-verdict="PASS" onclick="setVerdictFilter(this)">Passed ({
+        verdict_counts[Verdict.PASS]
+    })</button>
+          <button class="filter-tab" data-verdict="FAIL" onclick="setVerdictFilter(this)">Failed ({
+        verdict_counts[Verdict.FAIL]
+    })</button>
+          {
+        f'<button class="filter-tab" data-verdict="JUDGE_FINDINGS" onclick="setVerdictFilter(this)">Judge Findings ({judge_findings_count})</button>'
+        if judge_findings_count
+        else ""
+    }
+          {
+        f'<button class="filter-tab" data-verdict="BLOCKED" onclick="setVerdictFilter(this)">Blocked ({verdict_counts[Verdict.BLOCKED]})</button>'
+        if verdict_counts[Verdict.BLOCKED]
+        else ""
+    }
+          {
+        f'<button class="filter-tab" data-verdict="NOT_SCORED" onclick="setVerdictFilter(this)">Not Scored ({verdict_counts[Verdict.NOT_SCORED]})</button>'
+        if verdict_counts[Verdict.NOT_SCORED]
+        else ""
+    }
         </div>
       </div>
       <div class="toolbar-right">
-        {f'<select id="cat-filter" class="filter-select" onchange="filterTurns()"><option value="all">All Categories</option>{category_options}</select>' if category_options else ""}
+        {
+        f'<select id="cat-filter" class="filter-select" onchange="filterTurns()"><option value="all">All Categories</option>{category_options}</select>'
+        if category_options
+        else ""
+    }
         {combo_filter_html}
       </div>
     </div>
@@ -3023,7 +3868,9 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
     <!-- Pagination Controls -->
     <div class="pagination-bar" id="pagination-bar">
       <div class="pagination-info">
-        Showing <span id="page-range-start">1</span>&ndash;<span id="page-range-end">25</span> of <span id="page-total-count">{len(run.results)}</span> turns
+        Showing <span id="page-range-start">1</span>&ndash;<span id="page-range-end">25</span> of <span id="page-total-count">{
+        len(run.results)
+    }</span> turns
       </div>
       <div class="pagination-controls">
         <button type="button" class="btn-page" id="btn-page-first" onclick="goToPage(1)" title="First Page">&laquo;</button>

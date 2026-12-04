@@ -35,7 +35,7 @@ Open the HTML report in `demo/mindzeval-results/`. The sample agent fails some c
 ## 3. Connect your own agent
 
 1. Copy `demo/mindzeval.yaml` next to your project and point `agent` at your agent: [connecting agents](guides/connecting-agents.md). Runnable examples for specific frameworks are in [mindzeval-integration-examples](https://github.com/MindzKonnected/mindzeval-integration-examples).
-2. Point `database.url` at a **read-only** login, using `${ENV_VAR}` for the password.
+2. Point `database.url` at a **read-only** login, using `${ENV_VAR}` for the password (from your shell or a gitignored `.env` / `.env.mindzeval` file).
 3. Write 10–20 cases from questions your users really ask: [case format](reference/case-format.md). Include a few vague and out-of-scope questions, plus clear ones that must *not* trigger a clarifying question.
 4. Run:
 
@@ -47,7 +47,7 @@ mindzeval run
 
 ## 4. Tell us what happened
 
-MindzEval is in early release (`0.1.1`) and community feedback directly shapes what we prioritize next:
+MindzEval is in early release (`0.2.0`) and community feedback directly shapes what we prioritize next:
 
 - **Questions, ideas, or general feedback:** Start a thread in [GitHub Discussions](https://github.com/MindzKonnected/mindzeval/discussions).
 - **Unexpected score or bug:** Open an issue using the **"My score looks wrong"** form in the [mindzeval issue tracker](https://github.com/MindzKonnected/mindzeval/issues/new/choose). Most useful:

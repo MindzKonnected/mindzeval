@@ -17,7 +17,7 @@ from typing import Any
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import ParseError
+from sqlglot.errors import SqlglotError
 
 from mindzeval.errors import SQLGuardError
 
@@ -123,7 +123,7 @@ def check_read_only(
 
     try:
         statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
-    except ParseError as exc:
+    except SqlglotError as exc:
         first = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
         raise SQLGuardError(f"the SQL could not be parsed: {first}", "parse") from None
 
@@ -161,7 +161,7 @@ def referenced_tables(sql: str, *, dialect: str | None = None) -> list[tuple[str
     """``(schema, table)`` pairs referenced by ``sql``, excluding CTE names. Empty if unparsable."""
     try:
         parsed = sqlglot.parse_one(sql, read=dialect)
-    except ParseError:
+    except SqlglotError:
         return []
     if parsed is None:
         return []

@@ -181,16 +181,18 @@ def validate_turn(
     return out
 
 
-def _projected_columns(sql: str, dialect: str | None) -> set[str]:
-    """Column names used in the outermost SELECT list (including inside aggregates)."""
+def _referenced_columns(sql: str, dialect: str | None) -> set[str]:
+    """Column names referenced anywhere in ``sql`` (SELECT, JOIN ON/USING, WHERE, GROUP BY)."""
     try:
         tree = sqlglot.parse_one(sql, read=dialect)
-    except sqlglot.errors.ParseError:
+    except sqlglot.errors.SqlglotError:
         return set()
-    select = tree if isinstance(tree, exp.Select) else tree.find(exp.Select)
-    if select is None:
-        return set()
-    return {c.name.lower() for e in select.expressions for c in e.find_all(exp.Column)}
+    cols = {c.name.lower() for c in tree.find_all(exp.Column) if c.name}
+    for join in tree.find_all(exp.Join):
+        for col in join.args.get("using") or ():
+            if col.name:
+                cols.add(col.name.lower())
+    return cols
 
 
 def _content(result: QueryResult) -> list[str]:
@@ -217,14 +219,13 @@ class _OrphanProbe:
 
     def check(self, sql: str, result: QueryResult) -> str | None:
         tables = referenced_tables(sql, dialect=self._db.dialect)
-        table_names = {t.lower() for _, t in tables}
-        projected = _projected_columns(sql, self._db.dialect)
+        used_cols = _referenced_columns(sql, self._db.dialect)
         touched: list[tuple[Ref, Ref, int]] = []
         for schema, table in tables:
             for child, parent in self._relationships(schema, table):
-                # Only relevant when the answer is about the *referenced* records:
-                # the reference column is selected / counted, or the parent table is joined.
-                if child[2].lower() not in projected and parent[1].lower() not in table_names:
+                # Only relevant when the query actually references the foreign-key column
+                # (selecting, counting, filtering, or joining on it).
+                if child[2].lower() not in used_cols:
                     continue
                 count = self._orphan_count(child, parent)
                 if count:
@@ -291,7 +292,7 @@ class _OrphanProbe:
         dialect = self._db.dialect
         try:
             tree = sqlglot.parse_one(sql, read=dialect)
-        except sqlglot.errors.ParseError:
+        except sqlglot.errors.SqlglotError:
             return None
 
         by_table: dict[tuple[str, str], list[tuple[Ref, Ref]]] = {}

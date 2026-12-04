@@ -4,6 +4,19 @@ All notable changes to MindzEval are recorded here. The project follows
 [semantic versioning](https://semver.org/); until `1.0` the public interfaces may change
 between minor versions.
 
+## [0.2.0] - 2026-12-03
+
+### Added
+- **Opt-in AI as a Judge (`judge:` & `expect.judge`):** Dynamic rubric evaluation layer on top of deterministic SQL/safety/behavior checks supporting OpenAI, Google Gemini, Perplexity, OpenAI-compatible local/proxy servers, and custom Python callables (`judge.yaml` standalone files, inline `mindzeval.yaml`, Python `file.py:fn` shorthand, and `--judge` / `--judge-*` CLI flags).
+- **Safe defaults & presets:** Built-in presets `faithfulness` (`when: answer`), `answer_relevance` (`when: answer`), and `clarify_quality` (`when: [clarify, decline]`) gate by default (`gating: true`), while `sql_adjudicator` (`disputed_only`, `kind: diagnostic`) and all custom/case-level (`expect.judge`) rubrics default to `gating: false` (advisory) unless `gating: true` is opted in (`mindzeval lint` notes implicitly advisory rubrics).
+- **Hardening, privacy & reporting:** Delimited `<EVIDENCE_JSON>` prompt-injection isolation (`<`/`>` escaped), reason-before-score JSON schema, PII redaction across rows/SQL/history/context (`redact_pii: true`), deterministic `max_calls` budgets (`fail_on_budget_skip`), prompt/rubric provenance hashes, and HTML report views (**AI Judge Breakdown by Metric**, **Actionable Judge Findings**, **Judge Findings** filter, Matrix **Judge Pass**, Judge provenance pill, **AI Judge** Metrics Guide, and per-turn evaluation panels).
+- **Project `.env.mindzeval` / `.env` loading:** Automatically loads `.env`, `env.mindzeval`, and `.env.mindzeval` next to `mindzeval.yaml` (with shell/CI `os.environ` taking precedence) for config `${VAR}` interpolation, judge provider API keys, and CLI agent/DB runs, while continuing to block literal secrets inside YAML files.
+
+### Fixed
+- **Diagnostic metric separation (`kind: "diagnostic"`):** Diagnostic classifiers such as `sql_adjudicator` no longer count toward `judge_pass_rate` or render as `0%` fail bars; CLI, CSV, JSON, and HTML reports show classified counts and diagnostic label breakdowns cleanly, and **Actionable Judge Findings** now surfaces advisory rubric warnings and jumps directly to the exact turn card across filters and pagination.
+- **Golden-query orphan probe accuracy (`_referenced_columns`):** `_OrphanProbe` now checks whether a foreign-key column is actually referenced anywhere in the query (including `JOIN ... USING`) instead of matching only the parent table name, eliminating false-positive orphan warnings on unused self-referencing and secondary foreign keys while catching `WHERE` and `JOIN`-clause references.
+- **SQL guard tokenizer error handling:** `check_read_only` and SQL parser helpers now catch `SqlglotError` (including `TokenError` on malformed string escapes such as `'Women\'s Soccer'`) and surface a clean `SQLGuardError` (`sql_error`) rather than raising an unhandled exception.
+
 ## [0.1.1] - 2026-11-18
 
 ### Fixed

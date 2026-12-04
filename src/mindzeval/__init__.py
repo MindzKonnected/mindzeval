@@ -15,7 +15,14 @@ from mindzeval.errors import (
     QueryTimeoutError,
     SQLGuardError,
 )
-from mindzeval.loading import Project, find_config, load_cases, load_config, load_project
+from mindzeval.loading import (
+    Project,
+    find_config,
+    load_cases,
+    load_config,
+    load_judge_file,
+    load_project,
+)
 from mindzeval.results import TurnResult, Verdict
 from mindzeval.runner import RunResult, run, run_project, select_cases
 from mindzeval.schema import (
@@ -56,6 +63,7 @@ __all__ = [
     "find_config",
     "load_cases",
     "load_config",
+    "load_judge_file",
     "load_project",
     "run",
     "run_project",

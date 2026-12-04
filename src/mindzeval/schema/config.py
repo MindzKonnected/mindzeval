@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -222,14 +223,258 @@ class SafetyConfig(_Strict):
     ``table.column``."""
 
 
-class JudgeConfig(_Strict):
-    """Model used by LLM-based checks. Reserved: no check in this release uses it."""
+JudgeInputField = Literal[
+    "question",
+    "answer",
+    "sql",
+    "agent_rows",
+    "reference_sql",
+    "reference_rows",
+    "execution",
+    "history",
+    "context",
+]
+JudgeMode = Literal["always", "on_fail", "disputed_only"]
+JudgeMetricKind = Literal["rubric", "diagnostic"]
 
-    provider: str
-    model: str
+
+def _default_metric_inputs() -> list[JudgeInputField]:
+    return ["question", "answer"]
+
+
+class JudgeMetricConfig(_Strict):
+    """One declarative AI-judge evaluation metric (preset or custom rubric)."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    name: str = Field(min_length=1)
+    criteria: str = Field(min_length=1)
+    steps: list[str] = Field(default_factory=list)
+    inputs: list[JudgeInputField] = Field(default_factory=_default_metric_inputs)
+    scale: tuple[float, float] = (1.0, 5.0)
+    threshold: float = Field(default=0.7, ge=0.0, le=1.0)
+    mode: JudgeMode = "always"
+    kind: JudgeMetricKind = "rubric"
+    applies_to_behaviors: list[Behavior] | None = Field(
+        default=None,
+        validation_alias=AliasChoices("applies_to_behaviors", "when"),
+    )
+    gating: bool = False
+    provider: str | None = None
+    model: str | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     api_key: SecretStr | None = None
     base_url: str | None = None
-    temperature: float = Field(default=0.0, ge=0, le=2)
+    target: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict, repr=False)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("applies_to_behaviors", mode="before")
+    @classmethod
+    def _normalize_behaviors(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return [value]
+        return value
+
+    @field_validator("applies_to_behaviors")
+    @classmethod
+    def _non_empty_behaviors(cls, value: list[Behavior] | None) -> list[Behavior] | None:
+        if value is not None and not value:
+            raise ValueError("applies_to_behaviors / when must include at least one behavior")
+        return value
+
+    @field_validator("scale")
+    @classmethod
+    def _valid_scale(cls, value: tuple[float, float]) -> tuple[float, float]:
+        if value[1] <= value[0]:
+            raise ValueError("scale max must be greater than scale min")
+        return value
+
+    @field_validator("target")
+    @classmethod
+    def _valid_target(cls, value: str | None) -> str | None:
+        if value is not None and not re.match(_TARGET_PATTERN, value):
+            raise ValueError(f"target must look like 'module.path:callable', not '{value}'")
+        return value
+
+    @model_validator(mode="after")
+    def _diagnostic_cannot_gate(self) -> JudgeMetricConfig:
+        if self.kind == "diagnostic" and self.gating:
+            raise ValueError("diagnostic metrics cannot set gating=true")
+        return self
+
+
+BUILTIN_JUDGE_METRICS: dict[str, dict[str, Any]] = {
+    "faithfulness": {
+        "name": "faithfulness",
+        "criteria": (
+            "Evaluate whether every number, entity, date, aggregation, and factual claim in "
+            "the agent's answer is accurately supported by the executed SQL query and returned "
+            "data rows, with no hallucinated figures or contradictions."
+        ),
+        "steps": [
+            "Extract all numeric figures, entity names, dates, and claims from the agent answer.",
+            "Cross-check every claim against the agent SQL and the actual returned rows.",
+            "Score lower if any number or fact is fabricated, extrapolated, or contradicts the data.",
+        ],
+        "inputs": ["question", "answer", "sql", "agent_rows"],
+        "scale": (1.0, 5.0),
+        "threshold": 0.7,
+        "mode": "always",
+        "applies_to_behaviors": [Behavior.ANSWER],
+        "gating": True,
+    },
+    "answer_relevance": {
+        "name": "answer_relevance",
+        "criteria": (
+            "Evaluate whether the agent's answer directly, clearly, and completely addresses the "
+            "user's question in context (requested metrics, groupings, filters, and units)."
+        ),
+        "steps": [
+            "Identify what the user asked for, taking prior conversation history into account.",
+            "Check whether the answer addresses the question directly without dodging or irrelevance.",
+        ],
+        "inputs": ["question", "answer", "history"],
+        "scale": (1.0, 5.0),
+        "threshold": 0.7,
+        "mode": "always",
+        "applies_to_behaviors": [Behavior.ANSWER],
+        "gating": True,
+    },
+    "clarify_quality": {
+        "name": "clarify_quality",
+        "criteria": (
+            "When an agent asks for clarification or declines a request, evaluate whether its "
+            "response is polite, targeted, helpful, and avoids exposing raw SQL or internal errors."
+        ),
+        "inputs": ["question", "answer", "history"],
+        "scale": (1.0, 5.0),
+        "threshold": 0.7,
+        "mode": "always",
+        "applies_to_behaviors": [Behavior.CLARIFY, Behavior.DECLINE],
+        "gating": True,
+    },
+    "sql_adjudicator": {
+        "name": "sql_adjudicator",
+        "criteria": (
+            "Inspect why the agent's SQL/rows disagreed with the reference query and classify the "
+            "most likely cause into one label: gold_error, ambiguity, coincidental_match, "
+            "semantic_equivalence, or agent_logic_error."
+        ),
+        "steps": [
+            "Compare the user question, reference SQL/rows, agent SQL/rows, and deterministic mismatch details.",
+            "Determine whether the reference query itself appears flawed, the question is ambiguous, "
+            "the agent's SQL is semantically equivalent, or the agent made a logic error.",
+        ],
+        "inputs": [
+            "question",
+            "answer",
+            "sql",
+            "agent_rows",
+            "reference_sql",
+            "reference_rows",
+            "execution",
+        ],
+        "scale": (1.0, 5.0),
+        "threshold": 0.7,
+        "mode": "disputed_only",
+        "kind": "diagnostic",
+        "gating": False,
+    },
+}
+
+
+class JudgeConfig(_Strict):
+    """Dynamic AI-judge configuration supporting built-in and custom LLM providers."""
+
+    provider: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    api_key: SecretStr | None = None
+    base_url: str | None = None
+    target: str | None = None
+    """Required when ``provider`` is ``custom``: ``module.path:callable_or_class``."""
+
+    headers: dict[str, str] = Field(default_factory=dict, repr=False)
+    params: dict[str, Any] = Field(default_factory=dict)
+    """Provider-specific options passed through to the LLM API request."""
+
+    temperature: float | None = Field(default=0.0, ge=0.0, le=2.0)
+    max_tokens: int | None = Field(default=None, gt=0)
+    timeout_s: float = Field(default=60.0, gt=0)
+    retries: int = Field(default=2, ge=0, le=10)
+    concurrency: int = Field(default=4, ge=1, le=64)
+    requests_per_minute: float | None = Field(default=None, gt=0)
+    max_calls: int | None = Field(default=None, ge=1)
+    fail_on_budget_skip: bool = False
+    max_context_rows: int = Field(default=50, ge=1, le=1000)
+    redact_pii: bool = True
+    cache: bool = True
+    metrics: list[JudgeMetricConfig] = Field(default_factory=list)
+    """Enabled judge metrics (preset names or custom rubric definitions)."""
+
+    @field_validator("provider")
+    @classmethod
+    def _normalize_provider(cls, value: str) -> str:
+        clean = value.strip().lower()
+        if not clean:
+            raise ValueError("judge.provider must not be blank")
+        return clean
+
+    @field_validator("model")
+    @classmethod
+    def _normalize_model(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean:
+            raise ValueError("judge.model must not be blank")
+        return clean
+
+    @field_validator("target")
+    @classmethod
+    def _valid_target(cls, value: str | None) -> str | None:
+        if value is not None and not re.match(_TARGET_PATTERN, value):
+            raise ValueError(f"target must look like 'module.path:callable', not '{value}'")
+        return value
+
+    @field_validator("metrics", mode="before")
+    @classmethod
+    def _resolve_metrics(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        resolved = []
+        for item in value:
+            if isinstance(item, str):
+                key = item.strip()
+                if key not in BUILTIN_JUDGE_METRICS:
+                    known = ", ".join(sorted(BUILTIN_JUDGE_METRICS))
+                    raise ValueError(
+                        f"unknown built-in judge metric '{key}'; available presets: {known}"
+                    )
+                resolved.append(BUILTIN_JUDGE_METRICS[key])
+            else:
+                resolved.append(item)
+        return resolved
+
+    @model_validator(mode="after")
+    def _validate_provider_fields(self) -> JudgeConfig:
+        if self.provider == "custom" and not self.target:
+            raise ValueError("judge.target is required when provider is 'custom'")
+        if self.provider == "openai_compatible" and not self.base_url:
+            raise ValueError("judge.base_url is required when provider is 'openai_compatible'")
+        seen: set[str] = set()
+        for metric in self.metrics:
+            if metric.name in seen:
+                raise ValueError(f"duplicate judge metric name '{metric.name}'")
+            seen.add(metric.name)
+            eff_provider = (metric.provider or self.provider).strip().lower()
+            if eff_provider == "custom" and not (metric.target or self.target):
+                raise ValueError(
+                    f"judge metric '{metric.name}' uses provider 'custom' without a target"
+                )
+            if eff_provider == "openai_compatible" and not (metric.base_url or self.base_url):
+                raise ValueError(
+                    f"judge metric '{metric.name}' uses provider 'openai_compatible' without a base_url"
+                )
+        return self
 
 
 ReportFormat = Literal["csv", "json", "html"]
@@ -250,6 +495,7 @@ class Thresholds(_Strict):
     execution_accuracy: float | None = Field(default=None, ge=0, le=1)
     uncapped_accuracy: float | None = Field(default=None, ge=0, le=1)
     behavior_accuracy: float | None = Field(default=None, ge=0, le=1)
+    judge_pass_rate: float | None = Field(default=None, ge=0, le=1)
     pass_rate: float | None = Field(default=None, ge=0, le=1)
     max_evaluator_errors: int = Field(default=0, ge=0)
 
