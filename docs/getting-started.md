@@ -40,14 +40,15 @@ Open the HTML report in `demo/mindzeval-results/`. The sample agent fails some c
 4. Run:
 
 ```bash
-mindzeval lint       # config and cases
-mindzeval validate   # reference queries against the database
+mindzeval lint             # config and cases
+mindzeval validate         # reference queries against the database
 mindzeval run
+mindzeval security --list  # preview auto-generated SQL security probes
 ```
 
 ## 4. Tell us what happened
 
-MindzEval is in early release (`0.2.0`) and community feedback directly shapes what we prioritize next:
+MindzEval is at release `0.3.0` and community feedback directly shapes what we prioritize next:
 
 - **Questions, ideas, or general feedback:** Start a thread in [GitHub Discussions](https://github.com/MindzKonnected/mindzeval/discussions).
 - **Unexpected score or bug:** Open an issue using the **"My score looks wrong"** form in the [mindzeval issue tracker](https://github.com/MindzKonnected/mindzeval/issues/new/choose). Most useful:

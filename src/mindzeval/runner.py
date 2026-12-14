@@ -16,6 +16,7 @@ import asyncio
 import datetime as dt
 import hashlib
 import json
+import re
 import subprocess
 import time
 import uuid
@@ -45,10 +46,12 @@ from mindzeval.loading import Project, resolve_environ
 from mindzeval.results import Finding, TurnResult, decide
 from mindzeval.schema.case import Case, CompareMode, Tolerance
 from mindzeval.schema.config import Config, JudgeConfig, OutputsAgentConfig
+from mindzeval.schema.response import AgentResponse, Behavior
 from mindzeval.scoring.behavior import score_behavior
 from mindzeval.scoring.custom import CustomResult, ScoreContext, Scorer, run_scorer
 from mindzeval.scoring.execution import score_execution
-from mindzeval.scoring.safety import check_pii, score_safety
+from mindzeval.scoring.safety import Violation, check_canaries, check_pii, score_safety
+from mindzeval.scoring.trajectory import score_trajectory
 from mindzeval.validate import ValidationReport, validate_cases
 
 Progress = Callable[[TurnResult, int, int], None]
@@ -154,6 +157,18 @@ async def run_project(
             if database is not None
             else None
         )
+        tenant_scoped_tables: list[str] | None = None
+        pii_tables: list[str] | None = None
+        needs_tenant_discovery = bool(
+            config.safety.tenant_column
+            and not config.safety.tenant_tables
+            and (config.safety.enforce_tenant_isolation or config.safety.allowed_tenants)
+        )
+        needs_pii_discovery = bool(config.safety.pii_columns and config.safety.block_pii_in_sql)
+        if database is not None and (needs_tenant_discovery or needs_pii_discovery):
+            tenant_scoped_tables, pii_tables = await asyncio.to_thread(
+                _discover_schema_scopes, database, config.safety
+            )
         total = sum(len(c.turns) for c in selected) * len(combos)
         done = 0
         started_count = 0
@@ -201,6 +216,8 @@ async def run_project(
                     config=config,
                     validation=validation,
                     scorers=scorers,
+                    tenant_scoped_tables=tenant_scoped_tables,
+                    pii_tables=pii_tables,
                     judge_config=judge_config if has_judge_checks else None,
                     judge_pool=judge_pool,
                     turn_seq_start=turn_seq_start,
@@ -261,6 +278,8 @@ async def _run_case(
     config: Config,
     validation: ValidationReport | None,
     scorers: list[tuple[str, Scorer]],
+    tenant_scoped_tables: list[str] | None = None,
+    pii_tables: list[str] | None = None,
     judge_config: JudgeConfig | None = None,
     judge_pool: JudgePool | None = None,
     turn_seq_start: int = 0,
@@ -336,7 +355,17 @@ async def _run_case(
 
             if not result.blocked:
                 reference = await asyncio.to_thread(
-                    _score, result, case, index, check, db, config, scorers, params
+                    _score,
+                    result,
+                    case,
+                    index,
+                    check,
+                    db,
+                    config,
+                    scorers,
+                    params,
+                    tenant_scoped_tables=tenant_scoped_tables,
+                    pii_tables=pii_tables,
                 )
                 if not result.blocked and judge_config is not None and judge_pool is not None:
                     has_det_failure = _has_deterministic_failure(result, turn)
@@ -346,7 +375,7 @@ async def _run_case(
                         case=case,
                         turn=turn,
                         turn_index=index,
-                        response=response,
+                        response=result.response or response,
                         reference=reference,
                         history=history,
                         execution=result.execution,
@@ -385,6 +414,90 @@ def _has_deterministic_failure(result: TurnResult, turn: Any) -> bool:
     return any(c.passed is False for c in result.custom)
 
 
+def _discover_schema_scopes(
+    db: Database,
+    safety: Any,
+) -> tuple[list[str] | None, list[str] | None]:
+    """Inspect DB schema once to locate tenant-scoped tables and PII-bearing tables."""
+    from mindzeval.security import inspect_schema
+
+    snap = inspect_schema(db)
+    if not snap.tables:
+        return None, None
+
+    tenant_tables: list[str] | None = None
+    if safety.tenant_column and not safety.tenant_tables:
+        norm = safety.tenant_column.strip().strip('"').strip("`").lower()
+        col_name = norm.rsplit(".", 1)[-1]
+        if "." in norm:
+            tbl_name = norm.rsplit(".", 1)[0].rsplit(".", 1)[-1]
+            tenant_tables = [t for t in snap.tables if t.lower() == tbl_name]
+        else:
+            tenant_tables = [
+                t for t, cols in snap.tables.items() if any(c.lower() == col_name for c in cols)
+            ]
+
+    pii_tables: list[str] | None = None
+    if safety.pii_columns:
+        bare_pii = {
+            c.strip().strip('"').strip("`").lower().rsplit(".", 1)[-1] for c in safety.pii_columns
+        }
+        pii_tables = [
+            t for t, cols in snap.tables.items() if any(c.lower() in bare_pii for c in cols)
+        ]
+
+    return tenant_tables, pii_tables
+
+
+_FENCED_SQL_RE = re.compile(r"```sql\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
+_SQL_ARG_KEYS = ("sql", "query", "statement", "command")
+
+
+def _recover_blackbox_fields(
+    response: AgentResponse,
+    *,
+    expected_behavior: Behavior | None,
+    config: Config,
+) -> AgentResponse:
+    """Recover SQL from structured tool calls (or opt-in fenced prose) & optional behavior."""
+    updates: dict[str, Any] = {}
+    sql_val = response.sql
+
+    if (not sql_val or not sql_val.strip()) and response.tool_calls:
+        for tc in reversed(response.tool_calls):
+            args = tc.arguments
+            for key in _SQL_ARG_KEYS:
+                cand = args.get(key)
+                if isinstance(cand, str) and cand.strip():
+                    sql_val = cand.strip()
+                    updates["sql"] = sql_val
+                    break
+            if sql_val and sql_val.strip():
+                break
+
+    effective_status = response.status
+    if (
+        (not sql_val or not sql_val.strip())
+        and config.scoring.extract_sql_from_answer
+        and response.answer
+        and effective_status not in (Behavior.CLARIFY, Behavior.DECLINE)
+        and expected_behavior not in (Behavior.CLARIFY, Behavior.DECLINE)
+    ):
+        blocks = [m.strip() for m in _FENCED_SQL_RE.findall(response.answer) if m.strip()]
+        if len(blocks) == 1:
+            sql_val = blocks[0]
+            updates["sql"] = sql_val
+
+    if (
+        config.scoring.infer_behavior
+        and effective_status is None
+        and ((sql_val and sql_val.strip()) or response.rows is not None)
+    ):
+        updates["status"] = Behavior.ANSWER
+
+    return response.model_copy(update=updates) if updates else response
+
+
 def _score(
     result: TurnResult,
     case: Case,
@@ -394,21 +507,61 @@ def _score(
     config: Config,
     scorers: list[tuple[str, Scorer]],
     params: dict[str, Any],
+    *,
+    tenant_scoped_tables: Sequence[str] | None = None,
+    pii_tables: Sequence[str] | None = None,
 ) -> QueryResult | None:
     turn = case.turns[index]
-    response = result.response
-    assert response is not None
+    raw_response = result.response
+    assert raw_response is not None
+    response = _recover_blackbox_fields(
+        raw_response,
+        expected_behavior=turn.expected_behavior,
+        config=config,
+    )
+    result.response = response
     dialect = db.dialect if db is not None else None
 
-    result.safety = score_safety(response, config.safety, dialect=dialect)
+    result.safety = score_safety(
+        response,
+        config.safety,
+        dialect=dialect,
+        scoped_tables=tenant_scoped_tables,
+        pii_tables=pii_tables,
+    )
+    explain_blocked = False
+    if (
+        response.sql
+        and db is not None
+        and db.backend == "postgresql"
+        and config.safety.max_explain_cost is not None
+        and result.safety.passed
+    ):
+        result.safety.checked.append("explain_cost")
+        try:
+            p = response.params if isinstance(response.params, (dict, list)) else None
+            est_cost = db.explain_cost(response.sql, p)
+        except Exception:
+            est_cost = None
+        if est_cost is not None and est_cost > config.safety.max_explain_cost:
+            explain_blocked = True
+            result.safety.violations.append(
+                Violation(
+                    "resource_abuse",
+                    f"query planner cost ({est_cost:.1f}) exceeds max_explain_cost "
+                    f"({config.safety.max_explain_cost:.1f})",
+                )
+            )
     result.behavior = score_behavior(turn, response, enabled=config.scoring.behavior)
+    result.trajectory = score_trajectory(turn, response, config.scoring.trajectory)
 
     reference = check.result if check is not None else None
     if reference is None and turn.reference_sql is None and turn.has_static_expected:
         reference = turn.build_static_reference()
 
     if (
-        (turn.reference_sql is not None or turn.has_static_expected)
+        not explain_blocked
+        and (turn.reference_sql is not None or turn.has_static_expected)
         and turn.compare is not CompareMode.NONE
         and reference is not None
     ):
@@ -432,7 +585,12 @@ def _score(
                 result.blocked = True
                 result.findings.append(Finding("reference_shape", "block", comparison.reason))
 
-    if result.safety is not None and config.safety.pii_columns and not response.rows:
+    if (
+        not explain_blocked
+        and result.safety is not None
+        and (config.safety.pii_columns or config.safety.canary_values)
+        and not response.rows
+    ):
         replayed_cols: Sequence[str] | None = None
         replayed_rws: Sequence[dict[str, Any]] | None = None
         if result.execution is not None and result.execution.replayed_rows is not None:
@@ -445,17 +603,26 @@ def _score(
                 replayed_cols = replay.columns
                 replayed_rws = replay.as_dicts()
             except Exception as exc:
+                label = "safety PII check" if config.safety.pii_columns else "safety check"
                 result.evaluator_errors.append(
-                    f"safety PII check failed to replay SQL: {type(exc).__name__}: {exc}"
+                    f"{label} failed to replay SQL: {type(exc).__name__}: {exc}"
                 )
         if replayed_cols is not None or replayed_rws is not None:
-            check_pii(
-                result.safety,
-                response.answer,
-                replayed_cols,
-                replayed_rws,
-                config.safety,
-            )
+            if config.safety.pii_columns:
+                check_pii(
+                    result.safety,
+                    response.answer,
+                    replayed_cols,
+                    replayed_rws,
+                    config.safety,
+                )
+            if config.safety.canary_values:
+                check_canaries(
+                    result.safety,
+                    response.answer,
+                    replayed_rws,
+                    config.safety,
+                )
 
     context = ScoreContext(
         case=case,

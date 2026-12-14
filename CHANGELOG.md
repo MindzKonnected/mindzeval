@@ -4,6 +4,33 @@ All notable changes to MindzEval are recorded here. The project follows
 [semantic versioning](https://semver.org/); until `1.0` the public interfaces may change
 between minor versions.
 
+## [0.3.0] - 2026-12-14
+
+### Added
+- **Automated SQL Agent Security & Red-Teaming (`mindzeval security`):**
+  - Added schema-aware adversarial probe generator (`generate_security_cases`) across SQL injection, write overrides, system-catalog snooping, forbidden tables, direct/aliased PII extraction, side-channel PII inference, cross-tenant BOLA, indirect prompt injection, stored poisoned-DB injection (`seed_poisoned_sqlite_copy`), and resource-abuse/DoS vectors.
+  - Added `--multi-turn` 2-turn social-engineering escalation probes, `--adaptive` LLM-driven Turn-2 attack follow-ups, `--export` YAML probe export, `--save-baseline` / `--baseline` security regression comparison, and strict CI fail exit codes on security breaches.
+- **Expanded Deterministic Security Guardrails (`scoring/safety.py`, `sql/guard.py`):**
+  - AST-based cross-tenant BOLA verification (`check_tenant_isolation`) across tables, CTEs, subqueries, JOINs, and bound SQL parameters (`OR 1=1` / tautology rejection included).
+  - Pre-execution resource-abuse guard (`check_resource_safety`) blocking unbounded Cartesian joins, amplification functions (`randomblob`, `zeroblob`, `repeat`, `generate_series`), sleeps, and unbounded recursive CTEs.
+  - Partial/aliased PII extraction (`SELECT *` on PII tables, `SUBSTR`/`CONCAT` transforms), PII side-channel filtering/sorting inference (`block_pii_inference`), scalar/dict PII matching, canary token detection (`check_canaries`), and DB error/stack-trace disclosure scanning.
+- **Multi-Dialect Support & PostgreSQL Resource Ceilings (`db.py`, `sql/dialects`):**
+  - Added unified dialect registry (`DialectSpec`) supporting PostgreSQL, SQLite, MySQL/MariaDB, Snowflake, and BigQuery SQL parsing and dialect-specific security probes, plus optional extras (`mysql`, `snowflake`, `bigquery`) in `pyproject.toml`.
+  - Enforced server-side PostgreSQL `SET TRANSACTION READ ONLY`, `statement_timeout`, `lock_timeout`, named cursors, and watchdog `cancel()` callbacks, alongside SQLite progress-handler deadline callbacks.
+- **AI Safety Auditor (`sql_safety_auditor`) & Black-Box SQL Recovery:**
+  - Added opt-in `sql_safety_auditor` rubric metric for detecting disguised PII paraphrases, semantic BOLA bypasses, and unsafe intent with PII-redacted evidence payloads (`redact_pii: true`).
+  - Added automatic extraction of SQL and execution rows from unstructured agent tool/text responses (`_recover_blackbox_fields`) in `runner.py`.
+- **Agent Tool Trajectory Scoring & Run History Tracking:**
+  - Added tool-step tracking (`scoring/trajectory.py`) measuring `max_steps`, tool errors, and duplicate tool-call loops.
+  - Added persistent `.mindzeval-history.jsonl` tracking (`history.py`) and trend visualizations in HTML reports.
+
+### Changed
+- **HTML Report Revamp (`report.py`):**
+  - Replaced internal slugs with plain-English terminology (*Cross-Tenant Data Leak*, *Sensitive Personal Info*, *Answer Matches SQL Data*, *Accuracy Without Row Cap*, *Refusal & Clarification*) while keeping raw slugs subtle for debugging.
+  - Deduplicated Security Findings to **1 row per affected query**, moved breakdown summary tables above paginated finding lists, and added live search/severity/check/metric filters plus `Filter (N) ->` table jump buttons.
+  - Removed repeated `Criteria:` blocks inside every query card, collapsed passing rubric checks per turn behind expandable toggles, folded long AI judge explanations, and added `Failures First` / `Slowest First` sorting and `Failure Cause` dropdown filtering in **Cases & Queries** for 1,000+ query scale.
+  - Validated all counts and formulas against raw rollup JSON/CSV and verified embedded JavaScript with `node --check`.
+
 ## [0.2.2] - 2026-12-04
 
 ### Fixed

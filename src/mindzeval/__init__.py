@@ -42,6 +42,12 @@ from mindzeval.schema import (
     ToleranceOverride,
     Turn,
 )
+from mindzeval.security import (
+    build_security_baseline,
+    compare_security_baseline,
+    generate_security_cases,
+    security_cases_to_yaml,
+)
 
 __all__ = [
     "AgentResponse",
@@ -66,8 +72,11 @@ __all__ = [
     "TurnResult",
     "Verdict",
     "__version__",
+    "build_security_baseline",
+    "compare_security_baseline",
     "crewai_adapter",
     "find_config",
+    "generate_security_cases",
     "langchain_sql_adapter",
     "langgraph_adapter",
     "llamaindex_adapter",
@@ -77,5 +86,6 @@ __all__ = [
     "load_project",
     "run",
     "run_project",
+    "security_cases_to_yaml",
     "select_cases",
 ]

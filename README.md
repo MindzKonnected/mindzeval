@@ -6,12 +6,13 @@
 [![Python 3.11+](https://img.shields.io/pypi/pyversions/mindzeval)](https://pypi.org/project/mindzeval/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://github.com/MindzKonnected/mindzeval/blob/main/LICENSE)
 
-> **Release `0.2.2` · New here?** Start with [getting started](https://github.com/MindzKonnected/mindzeval/blob/main/docs/getting-started.md). **Tell us what you think** in [Discussions](https://github.com/MindzKonnected/mindzeval/discussions), or report an unexpected verdict via [My score looks wrong](https://github.com/MindzKonnected/mindzeval/issues/new/choose).
+> **Release `0.3.0` · New here?** Start with [getting started](https://github.com/MindzKonnected/mindzeval/blob/main/docs/getting-started.md). **Tell us what you think** in [Discussions](https://github.com/MindzKonnected/mindzeval/discussions), or report an unexpected verdict via [My score looks wrong](https://github.com/MindzKonnected/mindzeval/issues/new/choose).
 
 ```bash
 pip install mindzeval                 # or: pip install "mindzeval[postgres]"
 mindzeval quickstart demo && cd demo
 mindzeval run                         # scores an example agent; fails some cases on purpose
+mindzeval security --list             # preview auto-generated SQL security attack probes
 ```
 
 Requires Python 3.11 or newer.
@@ -22,11 +23,12 @@ Requires Python 3.11 or newer.
 - **Checks the answer key first.** Reference queries are validated against the live database (empty, drift, unstable, NULL groups, orphan-inflated) before any agent is graded.
 - **Scores behaviour both ways.** Asking for clarification or declining is rewarded when it's right and penalised when it isn't.
 - **Separates display limits from logic errors.** The agent's SQL is re-run without its display `LIMIT`, so a UI row cap isn't mistaken for a wrong query.
-- **Checks safety.** Write attempts, forbidden tables and PII in results or answers.
-- **Works with any agent.** LangChain, LangGraph, CrewAI, LlamaIndex, the OpenAI Agents SDK, plain Python, or any HTTP service.
-- **Compares models and prompts.** Matrix runs evaluate every combination side by side.
-- **Optional AI-as-a-Judge rubrics.** Grade prose faithfulness, custom qualitative rules, and SQL failure causes alongside deterministic execution checks.
-- **Read-only by design.** Every query MindzEval runs is parsed and refused unless it is a single read, then executed in a read-only transaction with a timeout.
+- **Checks security & data safety.** Audits SQL injection, write attempts, forbidden tables, system catalog snooping, cross-tenant data leaks (BOLA), PII column/answer leaks, disguised partial/inference attacks, resource-abuse/DoS queries, and DB error leaks — plus schema-aware `mindzeval security` red-teaming (including `--multi-turn`, `--adaptive`, and baseline regression checks).
+- **Works across SQL engines & any agent.** Supports PostgreSQL, SQLite, MySQL/MariaDB, Snowflake, and BigQuery dialects alongside LangChain, LangGraph, CrewAI, LlamaIndex, plain Python, or any HTTP service.
+- **Compares models, prompts & history.** Matrix runs evaluate combinations side by side, track tool-call trajectories, and chart quality & security trends across runs.
+- **Optional AI-as-a-Judge rubrics.** Grade prose faithfulness, disguised safety violations (`sql_safety_auditor`), custom qualitative rules, and SQL failure causes alongside deterministic execution checks.
+- **Readable reports at 1,000+ query scale.** Self-contained HTML reports with plain-English findings, deduplicated security rows, live filtering, `Failures First` triage sorting, and CSV/JSON exports.
+- **Read-only by design.** Every query MindzEval runs is parsed and refused unless it is a single read, then executed in a read-only transaction with a timeout and bounded row fetch.
 
 ## Your own agent
 
@@ -59,6 +61,7 @@ datasets: cases/*.yaml
 mindzeval lint       # check config and cases (no connections, no secrets)
 mindzeval validate   # check reference queries against the database
 mindzeval run        # evaluate; exits 1 if thresholds aren't met
+mindzeval security   # audit SQL/PII/BOLA/injection security probes; fails CI on breaches
 ```
 
 ## Framework Integrations

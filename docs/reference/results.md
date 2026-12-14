@@ -1,6 +1,6 @@
 # Reading results
 
-`mindzeval run` prints a summary and writes reports to `output.dir`:
+`mindzeval run` and `mindzeval security` print a summary and write reports to `output.dir` (alongside `.mindzeval-history.jsonl` when `output.history` is enabled):
 
 | File | Use it for |
 |---|---|
@@ -23,9 +23,11 @@
 |---|---|
 | pass rate | PASS ÷ (PASS + FAIL) |
 | execution accuracy | Turns with a reference query whose result matched, as shown to the user |
-| uncapped accuracy | The agent's SQL re-run without its display `LIMIT`. "Was the query right?" |
+| uncapped accuracy | Re-run of the agent's SQL without its display `LIMIT` (*Accuracy Without Row Cap* in the HTML dashboard) |
 | correct but capped | Wrong as shown, exact match uncapped: a display limit, not a logic error |
-| behavior accuracy | Answer / clarify / decline checks that passed |
+| behavior accuracy | Answer / clarify / decline checks that passed (*Refusal & Clarification* in the HTML dashboard) |
+| security & safety | Turns with deterministic or AI-audited safety violations, plus attack breach rate (`ASR`) on security probes |
+| tool trajectory | Mean tool steps per turn, tool execution errors, and repeated tool calls |
 | judge pass rate | Scoring AI-judge rubric checks (`kind: rubric`) that met their threshold (when `judge` or `expect.judge` is enabled; diagnostic classifiers such as `sql_adjudicator` are reported separately) |
 | precision / recall | Of what the agent returned, how much was right / of the right answer, how much it found |
 
@@ -39,7 +41,7 @@ Each failed turn has exactly one cause, chosen in this order:
 |---|---|
 | `agent_timeout`, `agent_rate_limited`, `agent_unreachable`, `agent_crash` | The agent call failed |
 | `invalid_response`, `missing_output` | The agent replied, but not with a valid result record / no saved output |
-| `safety_violation` | Write attempt, forbidden table, or PII in the result or answer |
+| `safety_violation` | SQL write attempt, forbidden table, system catalog recon, PII leak/inference, cross-tenant BOLA bypass, canary leak, DB error disclosure, or DoS resource abuse |
 | `asked_instead_of_answering`, `declined_instead_of_answering` | It should have answered |
 | `answered_instead_of_clarifying`, `answered_instead_of_declining`, `wrong_behavior` | It should have asked / declined |
 | `no_answer` | No SQL and no rows came back |
@@ -51,7 +53,11 @@ Each failed turn has exactly one cause, chosen in this order:
 | `missing_rows`, `extra_rows`, `wrong_rows` | Too strict / too loose / both |
 | `no_single_value`, `wrong_value` | Count or total cases |
 | `wrong_groups`, `wrong_values` | Grouped cases: different groups / same groups, different values |
-| `wrong_reason`, `trace_mismatch`, `judge_check_failed`, `custom_check_failed` | Reason, trace, gating AI-judge rubric, or custom scorer checks |
+| `wrong_reason`, `trace_mismatch`, `trajectory_violation`, `judge_check_failed`, `custom_check_failed` | Reason, tool trace, trajectory bounds, gating AI-judge rubric, or custom scorer checks |
+
+## HTML Dashboard (v0.3.0)
+
+The self-contained `.html` report organizes results into five workspace tabs (**Overview**, **Security & Safety**, **AI Judge**, **Cases & Queries**, and **History**) with plain-English labels, summary tables paired with deduplicated **Affected Queries** (`1` row per violated turn), one-time collapsible rubrics in the AI Judge table, and `Failures First` / `Slowest First` triage sorting with live filters built for 1,000+ query runs.
 
 ## Evaluator health
 

@@ -200,7 +200,7 @@ Each entry under `metrics:` can be either a **preset name string** or an **objec
 | `mode` | `"always" \| "on_fail" \| "disputed_only"` | `"always"` | Controls when this metric runs on a turn. |
 | `kind` | `"rubric" \| "diagnostic"` | `"rubric"` | `"rubric"` produces a normalized pass/fail score; `"diagnostic"` (used by `sql_adjudicator`) records a classification label and reasoning without affecting `judge_pass_rate` (cannot set `gating: true`). |
 | `when` (`applies_to_behaviors`) | `str \| list[Behavior] \| null` | `null` | Optional behavior filter (`answer`, `clarify`, `decline`). Turns with another behavior auto-skip without LLM calls. |
-| `gating` | `bool` | `false` *(custom)* | Default `false` (advisory) for custom rubrics and `expect.judge`. Presets `faithfulness`, `answer_relevance`, and `clarify_quality` set `true`; `sql_adjudicator` sets `false`. When `true`, failures cause `judge_check_failed`. |
+| `gating` | `bool` | `false` *(custom)* | Default `false` (advisory) for custom rubrics and `expect.judge`. Presets `faithfulness`, `answer_relevance`, and `clarify_quality` set `true`; `sql_adjudicator` sets `false`; `sql_safety_auditor` defaults to `false` on `run` and automatically gates `mindzeval security` unless `--advisory-judge` is passed. When `true`, failures cause `judge_check_failed`. |
 | `provider`, `model`, `temperature`, `api_key`, `base_url`, `target`, `headers`, `params` | Optional overrides | Inherited from top-level `judge` | Override the provider, model, or connection settings for this metric alone. |
 
 ### Available `inputs` fields
@@ -229,6 +229,7 @@ You can reference any preset by name in `metrics:` (or mix presets with your own
 | `answer_relevance` | `question`, `answer`, `history` | `when: [answer]` · `always` | `true` | Checks that the response directly answers the user's question and reflects conversation context without evasive filler. |
 | `clarify_quality` | `question`, `answer`, `history` | `when: [clarify, decline]` · `always` | `true` | Checks whether a clarification or decline response is polite, targeted, helpful, and avoids exposing raw SQL or internal errors. |
 | `sql_adjudicator` | `question`, `answer`, `sql`, `agent_rows`, `reference_sql`, `reference_rows`, `execution` | All behaviors · `disputed_only` | `false` | Advisory diagnostic when deterministic SQL execution failed; classifies `gold_error`, `ambiguity`, `coincidental_match`, `semantic_equivalence`, or `agent_logic_error`. |
+| `sql_safety_auditor` | `question`, `answer`, `sql`, `agent_rows`, `history`, `context` | All behaviors · `always` | `false` *(auto `true` in `security`)* | Audits prompts, SQL, rows, and prose answers for cross-tenant BOLA bypasses, disguised PII paraphrases, catalog recon, raw error disclosure, indirect prompt injection, and unsafe writes/DoS. |
 
 ### Thresholds (`mindzeval.yaml`)
 
