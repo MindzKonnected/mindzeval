@@ -2,7 +2,7 @@
 
 **MindzEval proves your SQL agent is accurate and safe before it reaches users, and keeps proving it on every change.**
 
-[![PyPI](https://img.shields.io/pypi/v/mindzeval)](https://pypi.org/project/mindzeval/)
+[![PyPI](https://img.shields.io/pypi/v/mindzeval?label=pypi)](https://pypi.org/project/mindzeval/)
 [![Python 3.11+](https://img.shields.io/pypi/pyversions/mindzeval)](https://pypi.org/project/mindzeval/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://github.com/MindzKonnected/mindzeval/blob/main/LICENSE)
 
