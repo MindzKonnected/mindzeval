@@ -12,6 +12,7 @@ from mindzeval.scoring.behavior import BehaviorScore
 from mindzeval.scoring.custom import CustomResult
 from mindzeval.scoring.execution import ExecutionScore
 from mindzeval.scoring.safety import SafetyScore
+from mindzeval.scoring.trajectory import TrajectoryScore
 
 
 class Verdict(StrEnum):
@@ -62,6 +63,7 @@ CAUSES = (
     "wrong_values",
     "wrong_reason",
     "trace_mismatch",
+    "trajectory_violation",
     "judge_check_failed",
     "custom_check_failed",
 )
@@ -100,6 +102,7 @@ class TurnResult:
     execution: ExecutionScore | None = None
     behavior: BehaviorScore | None = None
     safety: SafetyScore | None = None
+    trajectory: TrajectoryScore | None = None
     judge: list[JudgeScore] = field(default_factory=list)
     custom: list[CustomResult] = field(default_factory=list)
     evaluator_errors: list[str] = field(default_factory=list)
@@ -160,6 +163,12 @@ def decide(result: TurnResult, *, expects_execution: bool) -> None:
                 failures.append(("wrong_reason", check.detail))
             elif check.name.startswith("trace."):
                 failures.append(("trace_mismatch", f"{check.name}: {check.detail}"))
+
+    trajectory = result.trajectory
+    if trajectory is not None and trajectory.checked:
+        checked = True
+        if not trajectory.passed:
+            failures.append(("trajectory_violation", "; ".join(trajectory.violations)))
 
     for j_score in result.judge:
         if j_score.passed is None or not j_score.gating:

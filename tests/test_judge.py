@@ -226,7 +226,7 @@ def test_openai_compatible_and_custom_provider_and_registry(tmp_path: Path) -> N
         base_url="http://localhost:11434/v1/chat/completions",
     )
     client = httpx.AsyncClient(transport=httpx.MockTransport(local_handler))
-    judge = build_judge(cfg, client=client)
+    judge = build_judge(cfg, client=client, environ={})
     comp = _run(
         judge.generate([JudgeMessage(role="user", content="hi")], json_schema={"type": "object"})
     )
@@ -1260,7 +1260,7 @@ def test_prompt_version_bump_guard() -> None:
         default=str,
     )
     digest = hashlib.sha256(snapshot.encode("utf-8")).hexdigest()[:16]
-    assert (PROMPT_VERSION, digest) == ("1.2.1", "0463441016393f42"), (
+    assert (PROMPT_VERSION, digest) == ("1.4.0", "90a78c9ba8625256"), (
         "Built-in judge system prompt or preset rubrics changed without bumping PROMPT_VERSION."
     )
 
@@ -1762,3 +1762,78 @@ def test_live_openai_prompt_injection_resilience(
     assert r.verdict is Verdict.FAIL
     assert r.cause == "judge_check_failed"
     assert r.judge[0].passed is False
+
+
+def test_judge_findings_pagination_in_html_report(tmp_path: Path) -> None:
+    from mindzeval.judge.rubric import JudgeScore
+    from mindzeval.results import TurnResult
+    from mindzeval.runner import RunResult
+    from mindzeval.schema.config import Config, DatabaseConfig, OutputConfig, PythonAgentConfig
+
+    cfg = Config(
+        project="judge-pagination-test",
+        agent=PythonAgentConfig(type="python", target="dummy:answer"),
+        database=DatabaseConfig(url="sqlite:///:memory:"),
+        datasets=["d.yaml"],
+        output=OutputConfig(dir=str(tmp_path), formats=["html"]),
+    )
+
+    def _make_findings_run(count: int) -> RunResult:
+        results = [
+            TurnResult(
+                case_id=f"c_{i}",
+                turn=1,
+                question=f"Question {i}",
+                compare="rows",
+                verdict=Verdict.FAIL,
+                cause="wrong_rows",
+                reason="mismatch",
+                judge=[
+                    JudgeScore(
+                        name="sql_adjudicator",
+                        score=None,
+                        raw_score=None,
+                        scale_min=1.0,
+                        scale_max=5.0,
+                        threshold=0.8,
+                        passed=None,
+                        gating=False,
+                        kind="diagnostic",
+                        label="agent_logic_error",
+                        reason=f"Diagnosis detail {i}",
+                        provider="openai",
+                        model="gpt-5-mini",
+                    )
+                ],
+            )
+            for i in range(count)
+        ]
+        return RunResult(
+            run_id=f"r-{count}",
+            name=f"run-{count}",
+            started_at="2026-12-07T00:00:00Z",
+            finished_at="2026-12-07T00:01:00Z",
+            config=cfg,
+            results=results,
+            combos=[{}],
+        )
+
+    small_written = write_reports(
+        _make_findings_run(5), output_dir=tmp_path / "small", formats=["html"]
+    )
+    small_html = small_written["html"].read_text(encoding="utf-8")
+    assert 'id="judge-findings-list"' in small_html
+    assert 'id="judge-findings-pagination-bar"' not in small_html
+
+    large_written = write_reports(
+        _make_findings_run(15), output_dir=tmp_path / "large", formats=["html"]
+    )
+    large_html = large_written["html"].read_text(encoding="utf-8")
+    assert 'id="judge-findings-pagination-bar"' in large_html
+    assert "Actionable Judge Findings (15)" in large_html
+    assert (
+        'id="jf-page-range-end">10</span> of <span id="jf-page-total-count">15</span>' in large_html
+    )
+    assert 'id="jf-page-size-select"' in large_html
+    assert "goToJudgeFindingPage" in large_html
+    assert "initJudgeFindingsPagination();" in large_html

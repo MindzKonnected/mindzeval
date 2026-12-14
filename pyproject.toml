@@ -5,13 +5,13 @@ build-backend = "hatchling.build"
 [project]
 name = "mindzeval"
 dynamic = ["version"]
-description = "Evaluation framework for SQL agents: result-based accuracy, behaviour scoring, multi-turn and golden-answer validation."
+description = "Evaluation and security auditing framework for SQL agents: result-based accuracy, PII/BOLA/injection auditing, behaviour scoring, multi-turn, and golden-answer validation."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{ name = "MindzKonnected" }]
-keywords = ["llm", "evaluation", "text-to-sql", "sql", "agents", "testing"]
+keywords = ["llm", "evaluation", "text-to-sql", "sql", "agents", "security", "testing"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -39,6 +39,15 @@ dependencies = [
 postgres = [
     "psycopg[binary]>=3.1,<4",
     "psycopg2-binary>=2.9,<3",
+]
+mysql = [
+    "PyMySQL>=1.1,<2",
+]
+snowflake = [
+    "snowflake-sqlalchemy>=1.6,<2",
+]
+bigquery = [
+    "sqlalchemy-bigquery>=1.11,<2",
 ]
 # Development tools are pinned exactly so every contributor and CI run uses the
 # same versions.

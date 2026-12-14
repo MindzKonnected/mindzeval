@@ -172,6 +172,9 @@ class Expectation(BaseModel):
     trace: dict[str, Any] = Field(default_factory=dict)
     """Trace assertions: ``{"dotted.path": expected_value}`` against the agent's trace."""
 
+    tools: list[str] = Field(default_factory=list)
+    """Tool names expected to be called during this turn."""
+
     judge: list[JudgeCriterion] = Field(default_factory=list)
     """Per-case AI-judge criteria evaluated when a judge is configured."""
 

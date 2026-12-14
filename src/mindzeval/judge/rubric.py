@@ -34,7 +34,7 @@ from mindzeval.scoring.safety import (
     redact_text_pii,
 )
 
-PROMPT_VERSION = "1.2.1"
+PROMPT_VERSION = "1.4.0"
 
 _EVALUATION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -310,6 +310,8 @@ def _metric_skip_reason(
         if turn_behavior is not None and turn_behavior not in metric.applies_to_behaviors:
             allowed = ", ".join(str(b) for b in metric.applies_to_behaviors)
             return f"applies to [{allowed}]; turn behavior is '{turn_behavior}'"
+    if metric.requires_execution and execution is None:
+        return "requires SQL execution comparison (skipped on non-execution turn)"
     if metric.mode == "on_fail" and not has_deterministic_failure:
         return "mode is on_fail and deterministic checks passed"
     if metric.mode == "disputed_only":

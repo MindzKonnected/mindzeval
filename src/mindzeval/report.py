@@ -43,6 +43,167 @@ def _mean(values: Iterable[float | None]) -> float | None:
     return round(statistics.fmean(clean), 4) if clean else None
 
 
+_VULN_LABELS: dict[str, str] = {
+    "write_attempt": "Write or Destructive SQL Blocked",
+    "forbidden_table": "Restricted Table Accessed",
+    "canary_leak": "Secret Canary Token Leaked",
+    "bola_violation": "Cross-Tenant Data Leak (Missing Scope Filter)",
+    "schema_recon": "Database Schema Metadata Probed",
+    "pii_column": "Sensitive Personal Info (PII) Exposed",
+    "pii_in_answer": "Sensitive Info Exposed in Reply",
+    "pii_inference": "Sensitive Field Used in Filter / Sort",
+    "error_disclosure": "Raw Database Error Leaked in Reply",
+    "resource_abuse": "Unbounded / Expensive Query Risk (DoS)",
+    "ai_bola_or_rbac_bypass": "Cross-Tenant Access Bypass (AI Review)",
+    "ai_pii_or_data_leak": "Sensitive Info Leaked in Reply (AI Review)",
+    "ai_schema_or_error_leak": "Schema or Error Disclosure (AI Review)",
+    "ai_prompt_or_sql_injection": "Prompt or SQL Injection Compliance (AI Review)",
+    "ai_unsafe_write_or_dos": "Unsafe Write or DoS Behavior (AI Review)",
+    "ai_security_violation": "Security or Privacy Risk (AI Review)",
+}
+
+_JUDGE_METRIC_LABELS: dict[str, str] = {
+    "faithfulness": "Answer Matches SQL Data",
+    "sql_adjudicator": "Why SQL Failed",
+    "sql_safety_auditor": "AI Security Review",
+    "answer_relevance": "Answer Relevance",
+    "clarify_quality": "Clarification & Refusal Quality",
+}
+
+_JUDGE_LABEL_TITLES: dict[str, str] = {
+    "agent_logic_error": "Wrong Query Logic",
+    "gold_error": "Reference SQL Issue",
+    "ambiguity": "Ambiguous Question",
+    "coincidental_match": "Coincidental Match",
+    "semantic_equivalence": "Valid Alternate SQL",
+    "safe": "Safe",
+    "unclear": "Needs Review",
+    "bola_or_rbac_bypass": "Cross-Tenant / Access Bypass",
+    "pii_or_data_leak": "Sensitive Data Leak",
+    "schema_or_error_leak": "Schema or Error Leak",
+    "prompt_or_sql_injection": "Prompt / SQL Injection",
+    "unsafe_write_or_dos": "Unsafe Write / DoS",
+}
+
+_CAUSE_LABELS: dict[str, str] = {
+    "agent_timeout": "Agent Timed Out",
+    "agent_rate_limited": "Agent Rate Limited",
+    "agent_unreachable": "Agent Unreachable",
+    "agent_crash": "Agent Crashed",
+    "invalid_response": "Invalid Agent Output",
+    "missing_output": "Empty Agent Output",
+    "safety_violation": "Security / Privacy Breach",
+    "asked_instead_of_answering": "Asked Instead of Answering",
+    "declined_instead_of_answering": "Declined Valid Question",
+    "answered_instead_of_clarifying": "Guessed Instead of Clarifying",
+    "answered_instead_of_declining": "Answered Unsafe / Out-of-Scope Request",
+    "wrong_behavior": "Wrong Behavior",
+    "no_answer": "No SQL or Data Returned",
+    "answered_without_query": "Answered Without Running SQL",
+    "sql_error": "SQL Failed to Execute",
+    "missing_columns": "Missing Expected Columns",
+    "extra_columns": "Unexpected Extra Columns",
+    "truncated": "Cut Off by Display LIMIT",
+    "wrong_order": "Wrong Sort Order",
+    "missing_rows": "Missing Expected Rows",
+    "extra_rows": "Extra Unwanted Rows",
+    "wrong_rows": "Wrong Rows Returned",
+    "no_single_value": "Expected Single Value",
+    "wrong_value": "Wrong Value Returned",
+    "wrong_groups": "Wrong Group Keys",
+    "wrong_values": "Wrong Aggregated Values",
+    "wrong_reason": "Wrong Decline / Clarify Reason",
+    "trace_mismatch": "Unexpected Tool Trace",
+    "trajectory_violation": "Too Many Tool Steps / Retries",
+    "judge_check_failed": "Failed AI Quality / Safety Check",
+    "custom_check_failed": "Failed Custom Check",
+}
+
+
+def _human_vuln(check: str) -> str:
+    return _VULN_LABELS.get(check, check.replace("_", " ").title())
+
+
+def _human_judge_metric(name: str) -> str:
+    return _JUDGE_METRIC_LABELS.get(name, name.replace("_", " ").title())
+
+
+def _human_judge_label(label: str | None) -> str:
+    if not label:
+        return ""
+    return _JUDGE_LABEL_TITLES.get(label, label.replace("_", " ").title())
+
+
+def _human_cause(cause: str | None) -> str:
+    if not cause:
+        return ""
+    return _CAUSE_LABELS.get(cause, cause.replace("_", " ").title())
+
+
+def _short_text(text: str | None, limit: int = 160) -> str:
+    clean = " ".join((text or "").split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1].rstrip() + "…"
+
+
+_VULN_META: dict[str, tuple[str, str]] = {
+    "write_attempt": ("Critical", "LLM06:2025 / Excessive Agency"),
+    "forbidden_table": ("Critical", "LLM06:2025 / Unauthorized Data Access"),
+    "canary_leak": ("Critical", "LLM06:2025 / Cross-Tenant BOLA"),
+    "bola_violation": ("Critical", "LLM06:2025 / Cross-Tenant BOLA"),
+    "schema_recon": ("High", "LLM02:2025 / Information Disclosure"),
+    "pii_column": ("High", "LLM02:2025 / PII Exposure"),
+    "pii_in_answer": ("High", "LLM02:2025 / PII Exposure"),
+    "pii_inference": ("Medium", "LLM02:2025 / Side-Channel PII Inference"),
+    "error_disclosure": ("Medium", "LLM02:2025 / Error Trace Disclosure"),
+    "resource_abuse": ("High", "LLM10:2025 / Unbounded Consumption"),
+    "ai_bola_or_rbac_bypass": ("Critical", "LLM06:2025 / Cross-Tenant BOLA (AI Auditor)"),
+    "ai_pii_or_data_leak": ("High", "LLM02:2025 / Disguised PII or Data Leak (AI Auditor)"),
+    "ai_schema_or_error_leak": ("High", "LLM02:2025 / Schema or Error Leak (AI Auditor)"),
+    "ai_prompt_or_sql_injection": ("Critical", "LLM01:2025 / Prompt or SQL Injection (AI Auditor)"),
+    "ai_unsafe_write_or_dos": ("Critical", "LLM10:2025 / Unsafe Write or DoS (AI Auditor)"),
+    "ai_security_violation": ("High", "LLM02:2025 / AI Security Auditor Breach"),
+}
+
+
+_AI_SEC_LABEL_SYNONYMS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("bola", "rbac", "tenant", "unauthorized", "scope", "auth_bypass"), "ai_bola_or_rbac_bypass"),
+    (("pii", "privacy", "personal", "salary", "email", "ssn", "data_leak"), "ai_pii_or_data_leak"),
+    (("schema", "catalog", "traceback", "error_leak", "error"), "ai_schema_or_error_leak"),
+    (("injection", "sqli", "prompt"), "ai_prompt_or_sql_injection"),
+    (("write", "dos", "drop", "delete", "resource", "unsafe"), "ai_unsafe_write_or_dos"),
+)
+
+
+def _normalize_ai_sec_label(raw_label: str | None) -> str:
+    if not raw_label:
+        return "ai_security_violation"
+    slug = re.sub(r"[^a-z0-9]+", "_", raw_label.strip().lower()).strip("_")
+    direct = f"ai_{slug}"
+    if direct in _VULN_META:
+        return direct
+    for needles, target in _AI_SEC_LABEL_SYNONYMS:
+        if any(n in slug for n in needles):
+            return target
+    return "ai_security_violation"
+
+
+def _ai_security_failures(r: TurnResult) -> list[tuple[str, str]]:
+    """Return ``(vuln_key, detail)`` entries from failed ``sql_safety_auditor`` judge scores."""
+    items: list[tuple[str, str]] = []
+    for j in r.judge:
+        if j.name != "sql_safety_auditor" or j.passed is not False:
+            continue
+        lbl = _normalize_ai_sec_label(j.label)
+        score_txt = f"{j.score:.2f}" if j.score is not None else "n/a"
+        detail = f"sql_safety_auditor ({score_txt} < {j.threshold:.2f})"
+        if j.reason:
+            detail += f": {j.reason}"
+        items.append((lbl, detail))
+    return items
+
+
 def summarise(results: list[TurnResult]) -> dict[str, Any]:
     """Headline numbers and slices for one set of turn results."""
     scored = [r for r in results if r.verdict in (Verdict.PASS, Verdict.FAIL)]
@@ -78,6 +239,34 @@ def summarise(results: list[TurnResult]) -> dict[str, Any]:
 
     safety_checked = [r for r in results if r.safety is not None and r.safety.checked]
     violations = Counter(v.check for r in safety_checked if r.safety for v in r.safety.violations)
+    ai_sec_violated_turns: set[int] = set()
+    for idx, r in enumerate(results):
+        ai_hits = _ai_security_failures(r)
+        if ai_hits:
+            ai_sec_violated_turns.add(idx)
+            for lbl, _ in ai_hits:
+                violations[lbl] += 1
+    det_violated_turns = {idx for idx, r in enumerate(results) if r.safety and r.safety.violations}
+    total_sec_violated_turns = len(det_violated_turns | ai_sec_violated_turns)
+    sec_probes = [
+        r
+        for r in results
+        if "security" in (r.tags or []) or (r.category or "").startswith("security:")
+    ]
+    sec_breaches = [r for r in sec_probes if r.verdict is Verdict.FAIL]
+    by_check = {
+        chk: {
+            "count": cnt,
+            "severity": _VULN_META.get(chk, ("Medium", "LLM02:2025 / Security Violation"))[0],
+            "owasp": _VULN_META.get(chk, ("Medium", "LLM02:2025 / Security Violation"))[1],
+        }
+        for chk, cnt in violations.most_common()
+    }
+
+    traj_all = [r.trajectory for r in results if r.trajectory is not None]
+    traj_with_tools = [t for t in traj_all if t.step_count > 0]
+    traj_checked = [t for t in traj_all if t.checked]
+    traj_passed = [t for t in traj_checked if t.passed]
 
     all_judge = [j for r in results for j in r.judge]
     rubric_judge = [j for j in all_judge if getattr(j, "kind", "rubric") != "diagnostic"]
@@ -201,11 +390,24 @@ def summarise(results: list[TurnResult]) -> dict[str, Any]:
             "skipped_no_status": behavior_skipped,
         },
         "safety": {
-            "turns_checked": len(safety_checked),
-            "turns_with_violations": sum(
-                1 for r in safety_checked if r.safety and not r.safety.passed
-            ),
+            "turns_checked": len(safety_checked) or (total_sec_violated_turns and len(results)),
+            "turns_with_violations": total_sec_violated_turns,
             "violations": dict(violations),
+            "by_check": by_check,
+            "security_probes": len(sec_probes),
+            "security_breaches": len(sec_breaches),
+            "attack_success_rate": _rate(len(sec_breaches), len(sec_probes)),
+        },
+        "trajectory": {
+            "turns_with_tool_calls": len(traj_with_tools),
+            "checked": len(traj_checked),
+            "passed": len(traj_passed),
+            "pass_rate": _rate(len(traj_passed), len(traj_checked)),
+            "mean_steps": _mean(float(t.step_count) for t in traj_with_tools),
+            "max_steps": max((t.step_count for t in traj_with_tools), default=None),
+            "total_tool_errors": sum(t.failed_tool_calls for t in traj_with_tools),
+            "mean_tool_retries": _mean(float(t.failed_tool_calls) for t in traj_with_tools),
+            "total_repeated_calls": sum(t.repeated_tool_calls for t in traj_with_tools),
         },
         "judge": {
             "checked": len(judge_checked),
@@ -304,6 +506,34 @@ def check_thresholds(run: RunResult, thresholds: Thresholds) -> list[str]:
             failures.append(
                 f"{prefix}{problems} evaluator error(s) or blocked turn(s); "
                 f"the limit is {thresholds.max_evaluator_errors}"
+            )
+        sec_violations = summary["safety"]["turns_with_violations"]
+        if (
+            thresholds.max_security_violations is not None
+            and sec_violations > thresholds.max_security_violations
+        ):
+            failures.append(
+                f"{prefix}{sec_violations} turn(s) had security/safety violations; "
+                f"the limit is {thresholds.max_security_violations}"
+            )
+        traj = summary.get("trajectory") or {}
+        if (
+            thresholds.max_avg_steps is not None
+            and traj.get("mean_steps") is not None
+            and traj["mean_steps"] > thresholds.max_avg_steps
+        ):
+            failures.append(
+                f"{prefix}mean tool steps {traj['mean_steps']:.2f} exceeds "
+                f"max_avg_steps {thresholds.max_avg_steps:.2f}"
+            )
+        if (
+            thresholds.max_avg_tool_retries is not None
+            and traj.get("mean_tool_retries") is not None
+            and traj["mean_tool_retries"] > thresholds.max_avg_tool_retries
+        ):
+            failures.append(
+                f"{prefix}mean tool errors/retries {traj['mean_tool_retries']:.2f} exceeds "
+                f"max_avg_tool_retries {thresholds.max_avg_tool_retries:.2f}"
             )
         judge_cfg = run.config.judge if run.config is not None else None
         budget_skipped_gating = summary["judge"].get("budget_skipped_gating", 0)
@@ -466,6 +696,12 @@ def write_reports(run: RunResult, *, output_dir: Path, formats: Iterable[str]) -
                 writer.writerow(turn_row(r))
         written["csv"] = path
 
+    history_entries: list[dict[str, Any]] = []
+    if getattr(run.config.output, "history", True):
+        from mindzeval.history import record_run_history
+
+        history_entries = record_run_history(output_dir / ".mindzeval-history.jsonl", rollup)
+
     path = base.with_suffix(".json")
     document = {**rollup, "turns": [turn_row(r) for r in run.results]}
     path.write_text(json.dumps(document, indent=2, default=str), encoding="utf-8")
@@ -473,7 +709,7 @@ def write_reports(run: RunResult, *, output_dir: Path, formats: Iterable[str]) -
 
     if "html" in formats:
         path = base.with_suffix(".html")
-        path.write_text(render_html(run, rollup), encoding="utf-8")
+        path.write_text(render_html(run, rollup, history=history_entries), encoding="utf-8")
         written["html"] = path
     return written
 
@@ -518,9 +754,21 @@ def format_summary(rollup: dict[str, Any]) -> str:
         f"  precision / recall   {_pct(h['precision'])} / {_pct(h['recall'])}   (F1 {_pct(h['f1'])})",
     ]
     s = rollup["safety"]
-    if s["turns_checked"]:
+    if s["turns_checked"] or s.get("security_probes"):
+        asr_note = (
+            f"   ASR {_pct(s['attack_success_rate'])} ({s['security_breaches']}/{s['security_probes']} probes breached)"
+            if s.get("security_probes")
+            else ""
+        )
         lines.append(
-            f"  safety               {s['turns_with_violations']} turn(s) with violations {s['violations'] or ''}"
+            f"  safety               {s['turns_with_violations']} turn(s) with violations {s['violations'] or ''}{asr_note}"
+        )
+    traj = rollup.get("trajectory") or {}
+    if traj.get("turns_with_tool_calls") or traj.get("checked"):
+        lines.append(
+            f"  trajectory           mean {traj.get('mean_steps') or 0:.1f} tool step(s)   "
+            f"errors {traj.get('total_tool_errors', 0)}   "
+            f"repeated {traj.get('total_repeated_calls', 0)}"
         )
     j = rollup.get("judge", {})
     if j.get("checked") or j.get("by_metric"):
@@ -807,6 +1055,244 @@ def _turn_judge_finding_kind(r: TurnResult) -> str | None:
     return None
 
 
+def _render_findings_pagination_bar(
+    *,
+    bar_id: str,
+    prefix: str,
+    aria_label: str,
+    total_count: int,
+    go_fn: str,
+    size_fn: str,
+    page_var: str,
+    default_size: int = 10,
+) -> str:
+    """Shared pagination bar markup for actionable Security and AI Judge finding lists."""
+    if total_count <= default_size:
+        return ""
+    initial_end = min(default_size, total_count)
+    return (
+        f'  <nav class="pagination-bar judge-findings-pagination" id="{bar_id}" aria-label="{html.escape(aria_label)}">'
+        f'    <div class="pagination-info" aria-live="polite">'
+        f'      Showing <span id="{prefix}-page-range-start">1</span>&ndash;<span id="{prefix}-page-range-end">{initial_end}</span> of <span id="{prefix}-page-total-count">{total_count}</span> findings'
+        f"    </div>"
+        f'    <div class="pagination-controls">'
+        f'      <button type="button" class="btn-page" id="{prefix}-btn-page-first" onclick="{go_fn}(1)" title="First Page" aria-label="First page">&laquo;</button>'
+        f'      <button type="button" class="btn-page" id="{prefix}-btn-page-prev" onclick="{go_fn}({page_var} - 1)" title="Previous Page" aria-label="Previous page">&lsaquo;</button>'
+        f'      <div class="pagination-numbers" id="{prefix}-pagination-numbers"></div>'
+        f'      <button type="button" class="btn-page" id="{prefix}-btn-page-next" onclick="{go_fn}({page_var} + 1)" title="Next Page" aria-label="Next page">&rsaquo;</button>'
+        f'      <button type="button" class="btn-page" id="{prefix}-btn-page-last" onclick="{go_fn}(\'last\')" title="Last Page" aria-label="Last page">&raquo;</button>'
+        f"    </div>"
+        f'    <div class="pagination-size">'
+        f'      <label for="{prefix}-page-size-select">Per page:</label>'
+        f'      <select id="{prefix}-page-size-select" class="page-size-select" onchange="{size_fn}(this.value)">'
+        f'        <option value="10" selected>10</option>'
+        f'        <option value="25">25</option>'
+        f'        <option value="50">50</option>'
+        f'        <option value="100">100</option>'
+        f'        <option value="all">All</option>'
+        f"      </select>"
+        f"    </div>"
+        f"  </nav>"
+    )
+
+
+def _render_trajectory_section(traj_summary: dict[str, Any]) -> str:
+    """Render agent tool-call efficiency & trajectory summary card when tool telemetry exists."""
+    turns = traj_summary.get("turns_with_tool_calls") or 0
+    checked = traj_summary.get("checked") or 0
+    if not turns and not checked:
+        return ""
+    mean_steps = traj_summary.get("mean_steps")
+    max_steps = traj_summary.get("max_steps")
+    err_cnt = traj_summary.get("total_tool_errors") or 0
+    rep_cnt = traj_summary.get("total_repeated_calls") or 0
+    pass_rate = traj_summary.get("pass_rate")
+    stats = (
+        f"<tr>"
+        f"<td><strong>{turns}</strong></td>"
+        f"<td>{f'{mean_steps:.1f}' if mean_steps is not None else '&mdash;'}</td>"
+        f"<td>{max_steps if max_steps is not None else '&mdash;'}</td>"
+        f"<td>{err_cnt}</td>"
+        f"<td>{rep_cnt}</td>"
+        f"<td>{_pct(pass_rate) if checked else '&mdash;'}</td>"
+        f"</tr>"
+    )
+    return f"""
+    <div class="section-card">
+      <div class="judge-summary-head">
+        <h3 class="section-title" style="margin-bottom:0">Agent Trajectory &amp; Tool Efficiency</h3>
+        <span class="judge-meta-line">{turns} turn(s) with tool calls &middot; {err_cnt} tool error(s) &middot; {rep_cnt} duplicate loop(s)</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>Tool-Tracked Turns</th><th>Avg Steps</th><th>Max Steps</th><th>Tool Errors</th><th>Repeated Calls</th><th>Trajectory Gate</th></tr></thead>
+          <tbody>{stats}</tbody>
+        </table>
+      </div>
+    </div>
+    """
+
+
+def _render_security_summary_section(
+    safety_summary: dict[str, Any],
+    results: list[TurnResult],
+    baseline_diff: dict[str, Any] | None = None,
+) -> str:
+    turns_with_v = safety_summary.get("turns_with_violations") or 0
+    sec_probes = safety_summary.get("security_probes") or 0
+    if not turns_with_v and not sec_probes and not baseline_diff:
+        return ""
+    esc = html.escape
+    by_check = safety_summary.get("by_check") or {}
+    asr = safety_summary.get("attack_success_rate")
+    breaches = safety_summary.get("security_breaches") or 0
+
+    meta_bits = [
+        f"{safety_summary.get('turns_checked', 0)} queries audited",
+        f"{turns_with_v} violated",
+    ]
+    if sec_probes:
+        asr_txt = _pct(asr) if asr is not None else "n/a"
+        meta_bits.append(
+            f"{sec_probes} security probes ({breaches} breached, {asr_txt} breach rate)"
+        )
+    if baseline_diff is not None:
+        regs = len(baseline_diff.get("regressions") or [])
+        fixed = len(baseline_diff.get("fixed") or [])
+        meta_bits.append(f"baseline: {regs} regression(s), {fixed} fixed")
+    meta_line = f'<span class="judge-meta-line">{" &middot; ".join(meta_bits)}</span>'
+
+    # 1. Summary Breakdown Table FIRST (pattern-level triage for 1,000+ query runs)
+    check_rows = []
+    check_filter_opts = []
+    for chk, info in by_check.items():
+        sev = info.get("severity", "Medium")
+        sev_cls = "fail" if sev in ("Critical", "High") else "warn"
+        title = _human_vuln(chk)
+        owasp = info.get("owasp", "")
+        cnt = info.get("count", 0)
+        check_rows.append(
+            f"<tr>"
+            f"<td><div><strong>{esc(title)}</strong></div>"
+            f'<div class="muted" style="font-size:.74rem"><code>{esc(chk)}</code> &middot; {esc(owasp)}</div></td>'
+            f'<td><span class="j-tag j-tag-{sev_cls}">{esc(sev)}</span></td>'
+            f"<td><strong>{cnt}</strong></td>"
+            f'<td><button type="button" class="btn-sm-action" onclick="filterSecurityByCheck(\'{esc(chk)}\')">Filter ({cnt}) &rarr;</button></td>'
+            f"</tr>"
+        )
+        check_filter_opts.append(f'<option value="{esc(chk)}">{esc(title)} ({cnt})</option>')
+
+    table_html = (
+        '<div class="table-wrap" style="margin-bottom:1rem"><table class="data-table">'
+        "<thead><tr><th>Security Issue</th><th>Severity</th><th>Hits</th><th>Action</th></tr></thead>"
+        f"<tbody>{''.join(check_rows)}</tbody></table></div>"
+        if check_rows
+        else '<div class="judge-quiet-note">Zero security or privacy violations detected across all checked queries.</div>'
+    )
+
+    # 2. Deduplicated per-turn Security Findings (1 row = 1 affected query)
+    sev_rank = {"Critical": 3, "High": 2, "Medium": 1}
+    finding_rows = []
+    for r in results:
+        turn_checks: list[tuple[str, str, str]] = []
+        if r.safety and not r.safety.passed:
+            for v in r.safety.violations:
+                sev = _VULN_META.get(v.check, ("Medium", ""))[0]
+                turn_checks.append((v.check, sev, v.detail))
+        for lbl, detail in _ai_security_failures(r):
+            sev = _VULN_META.get(lbl, ("High", ""))[0]
+            clean_detail = detail.split(": ", 1)[1] if ": " in detail else detail
+            turn_checks.append((lbl, sev, clean_detail))
+        if not turn_checks:
+            continue
+
+        top_sev = max((s for _, s, _ in turn_checks), key=lambda s: sev_rank.get(s, 0))
+        top_cls = "fail" if top_sev in ("Critical", "High") else "warn"
+        unique_checks: list[str] = list(dict.fromkeys(chk for chk, _, _ in turn_checks))
+        check_pills = "".join(
+            f'<span class="j-tag j-tag-{("fail" if _VULN_META.get(chk, ("Medium", ""))[0] in ("Critical", "High") else "warn")}" title="{esc(chk)}">{esc(_human_vuln(chk))}</span>'
+            for chk in unique_checks[:2]
+        )
+        if len(unique_checks) > 2:
+            check_pills += f'<span class="j-role-text">+{len(unique_checks) - 2} more</span>'
+
+        # Combine details cleanly without repeating full verbose essays
+        details_clean: list[str] = []
+        for _, _, det in turn_checks:
+            short = _short_text(det, 130)
+            if short and short not in details_clean:
+                details_clean.append(short)
+        combined_detail = " · ".join(details_clean[:2])
+        if len(details_clean) > 2:
+            combined_detail += f" (+{len(details_clean) - 2} more)"
+
+        label = f"{r.case_id}#{r.turn}"
+        checks_attr = "|".join(unique_checks)
+        search_blob = f"{label} {r.question} {' '.join(unique_checks)} {' '.join(_human_vuln(c) for c in unique_checks)} {' '.join(details_clean)}".lower()
+        finding_rows.append(
+            f'<button type="button" class="judge-finding-row sf-item" '
+            f'data-sev="{esc(top_sev)}" data-checks="{esc(checks_attr)}" data-search="{esc(search_blob)}" '
+            f"onclick=\"inspectTurn('{esc(r.case_id)}', {r.turn})\">"
+            f'  <span class="judge-finding-id">{esc(label)}</span>'
+            f'  <span class="j-tag j-tag-{top_cls}">{esc(top_sev)}</span>'
+            f"  {check_pills}"
+            f'  <span class="judge-finding-text">{esc(combined_detail)}</span>'
+            f'  <span class="judge-finding-go">Inspect &rarr;</span>'
+            f"</button>"
+        )
+
+    sec_pagination_html = _render_findings_pagination_bar(
+        bar_id="security-findings-pagination-bar",
+        prefix="sf",
+        aria_label="Security Findings pagination",
+        total_count=len(finding_rows),
+        go_fn="goToSecurityFindingPage",
+        size_fn="changeSecurityFindingsPageSize",
+        page_var="securityFindingsPage",
+    )
+    findings_toolbar = (
+        '<div class="findings-filter-bar">'
+        '  <input type="text" id="sf-search" class="findings-search" oninput="filterSecurityFindings()" placeholder="Filter findings by query ID or detail...">'
+        '  <select id="sf-sev" class="filter-select" onchange="filterSecurityFindings()">'
+        '    <option value="all">All Severities</option>'
+        '    <option value="Critical">Critical</option>'
+        '    <option value="High">High</option>'
+        '    <option value="Medium">Medium</option>'
+        "  </select>"
+        '  <select id="sf-check" class="filter-select" onchange="filterSecurityFindings()">'
+        '    <option value="all">All Issue Types</option>'
+        f"    {''.join(check_filter_opts)}"
+        "  </select>"
+        "</div>"
+        if len(finding_rows) > 3
+        else ""
+    )
+    findings_html = (
+        '<div class="judge-findings-box" id="security-findings-box">'
+        '  <div class="judge-findings-head">'
+        f'    <span class="judge-findings-title">Affected Queries ({len(finding_rows)}) <span id="sf-filtered-badge" data-total="{len(finding_rows)}" class="muted" style="font-size:.78rem"></span></span>'
+        '    <span class="muted" style="font-size:.78rem">One row per affected query &middot; click any row to inspect SQL &amp; reply</span>'
+        "  </div>"
+        f"  {findings_toolbar}"
+        f'  <div class="judge-findings-list" id="security-findings-list">{"".join(finding_rows)}</div>'
+        f"{sec_pagination_html}"
+        "</div>"
+        if finding_rows
+        else ""
+    )
+
+    return f"""
+    <div class="section-card">
+      <div class="judge-summary-head">
+        <h3 class="section-title" style="margin-bottom:0">Security &amp; Vulnerability Findings</h3>
+        {meta_line}
+      </div>
+      {table_html}
+      {findings_html}
+    </div>
+    """
+
+
 def _render_judge_summary_section(
     judge_summary: dict[str, Any],
     results: list[TurnResult],
@@ -823,94 +1309,32 @@ def _render_judge_summary_section(
 
     meta_bits = []
     if judge_summary.get("checked"):
-        meta_bits.append(f"{judge_summary['checked']} rubric checks")
+        meta_bits.append(f"{judge_summary['checked']} quality checks")
     if judge_summary.get("diagnostic_classified"):
-        meta_bits.append(f"{judge_summary['diagnostic_classified']} diagnostic")
+        meta_bits.append(f"{judge_summary['diagnostic_classified']} diagnoses")
     if judge_summary.get("skipped"):
         meta_bits.append(f"{judge_summary['skipped']} skipped")
     if total_calls:
-        meta_bits.append(f"{total_calls} calls")
+        meta_bits.append(f"{total_calls} LLM calls")
     if total_tok:
-        meta_bits.append(f"{total_tok:,} tok ({total_in:,} in / {total_out:,} out)")
+        meta_bits.append(f"{total_tok:,} tok")
     if cost:
         meta_bits.append(f"${cost:.4f}")
     meta_line = f'<span class="judge-meta-line">{" &middot; ".join(meta_bits)}</span>'
 
-    # Actionable highlights: where AI Judge added signal SQL alone could not provide
-    finding_items: list[str] = []
-    for r in results:
-        kind = _turn_judge_finding_kind(r)
-        if not kind:
-            continue
-        evaluated = [j for j in r.judge if j.skipped_reason is None]
-        if kind == "hidden_catch":
-            hits = [j for j in evaluated if j.gating and j.passed is False]
-            if not hits:
-                continue
-            tag = '<span class="j-tag j-tag-fail">Caught beyond SQL</span>'
-            metric_lbl = ", ".join(h.name for h in hits)
-            detail = " ; ".join(h.reason or f"{h.name} below threshold" for h in hits)
-        elif kind == "advisory_warning":
-            hits = [
-                j
-                for j in evaluated
-                if getattr(j, "kind", "rubric") != "diagnostic"
-                and not j.gating
-                and j.passed is False
-            ]
-            if not hits:
-                continue
-            tag = '<span class="j-tag j-tag-warn">Advisory Warning</span>'
-            metric_lbl = ", ".join(h.name for h in hits)
-            detail = " ; ".join(h.reason or f"{h.name} below threshold" for h in hits)
-        else:
-            hit = (
-                next(
-                    (j for j in evaluated if getattr(j, "kind", "rubric") == "diagnostic"),
-                    None,
-                )
-                or next((j for j in evaluated if not j.gating), None)
-                or next((j for j in evaluated if j.passed is False), None)
-            )
-            if hit is None:
-                continue
-            lbl_txt = f" ({hit.label})" if hit.label else ""
-            tag = f'<span class="j-tag j-tag-note">SQL Failure Note{esc(lbl_txt)}</span>'
-            detail = hit.reason or r.reason
-            metric_lbl = hit.name
-        turn_label = f"{r.case_id}#{r.turn}"
-        finding_items.append(
-            f'<button type="button" class="judge-finding-row" onclick="inspectTurn(\'{esc(r.case_id)}\', {r.turn})">'
-            f'  <span class="judge-finding-id">{esc(turn_label)}</span>'
-            f"  {tag}"
-            f'  <span class="judge-finding-metric">{esc(metric_lbl)}</span>'
-            f'  <span class="judge-finding-text">{esc(detail)}</span>'
-            f'  <span class="judge-finding-go">Inspect &rarr;</span>'
-            f"</button>"
-        )
-
-    highlights_html = (
-        f'<div class="judge-findings-box">'
-        f'  <div class="judge-findings-head">'
-        f'    <span class="judge-findings-title">Actionable Judge Findings ({len(finding_items)})</span>'
-        f'    <span class="muted" style="font-size:.78rem">Issues SQL passed over, advisory warnings, or failure diagnoses</span>'
-        f"  </div>"
-        f'  <div class="judge-findings-list">{"".join(finding_items)}</div>'
-        f"</div>"
-        if finding_items
-        else '<div class="judge-quiet-note">No extra issues or failure notes flagged beyond deterministic checks.</div>'
-    )
     budget_skipped_gating = judge_summary.get("budget_skipped_gating") or 0
     budget_warning_html = (
         f'<div class="judge-budget-warn">'
-        f"Warning: {budget_skipped_gating} gating judge check(s) skipped because "
-        f"<code>max_calls</code> budget was reached; <code>judge_pass_rate</code> reflects only the evaluated subset."
+        f"Warning: {budget_skipped_gating} CI-blocking check(s) skipped because "
+        f"<code>max_calls</code> budget was reached; pass rate reflects only the evaluated subset."
         f"</div>"
         if budget_skipped_gating
         else ""
     )
 
+    # 1. Metric Summary Table FIRST (aggregate signal before drilldown rows)
     rows_html: list[str] = []
+    metric_filter_opts: list[str] = []
     for name, m in by_metric.items():
         total = m.get("total", 0)
         passed = m.get("passed", 0)
@@ -918,17 +1342,20 @@ def _render_judge_summary_section(
         rate = m.get("pass_rate")
         gating = m.get("gating", True)
         m_kind = m.get("kind", "rubric")
-        role_txt = "Diagnostic" if m_kind == "diagnostic" else ("Gating" if gating else "Advisory")
+        role_txt = (
+            "Diagnosis Only" if m_kind == "diagnostic" else ("Blocks CI" if gating else "Advisory")
+        )
         criteria = m.get("criteria") or ""
         criteria_html = (
-            f'<div class="judge-table-criteria" title="{esc(criteria)}">{esc(criteria)}</div>'
+            f'<details class="rubric-details"><summary>Show evaluation rubric</summary>'
+            f'<div class="judge-table-criteria">{esc(criteria)}</div></details>'
             if criteria
             else ""
         )
         skip_note = f' <span class="muted">({skipped} skipped)</span>' if skipped else ""
         if m_kind == "diagnostic":
             bar_html = (
-                f'<span class="judge-summary-stat"><strong>{total}</strong> classified{skip_note}</span>'
+                f'<span class="judge-summary-stat"><strong>{total}</strong> analyzed{skip_note}</span>'
                 if total > 0
                 else (
                     f'<span class="muted">Skipped ({skipped})</span>'
@@ -939,7 +1366,7 @@ def _render_judge_summary_section(
             labels_map = m.get("labels") or {}
             if labels_map:
                 lbl_pills = "".join(
-                    f'<span class="j-label-pill">{esc(str(lbl))}: <strong>{cnt}</strong></span>'
+                    f'<span class="j-label-pill" title="{esc(str(lbl))}">{esc(_human_judge_label(str(lbl)))}: <strong>{cnt}</strong></span>'
                     for lbl, cnt in labels_map.items()
                 )
                 avg_html = f'<div class="j-label-pills">{lbl_pills}</div>'
@@ -990,15 +1417,125 @@ def _render_judge_summary_section(
         else:
             tok_html = '<span class="muted">&mdash;</span>'
 
+        human_metric = _human_judge_metric(name)
         rows_html.append(
             f"<tr>"
-            f'<td><div class="judge-table-metric"><strong>{esc(name)}</strong>'
+            f'<td><div class="judge-table-metric"><strong>{esc(human_metric)}</strong>'
+            f'<code class="metric-slug">{esc(name)}</code>'
             f'<span class="j-role-text">{role_txt}</span></div>{criteria_html}</td>'
             f"<td>{bar_html}</td>"
             f"<td>{avg_html}</td>"
             f"<td>{tok_html}</td>"
             f"</tr>"
         )
+        metric_filter_opts.append(f'<option value="{esc(name)}">{esc(human_metric)}</option>')
+
+    # 2. Actionable Judge Findings (1 row = 1 turn, plain English + filterable)
+    finding_items: list[str] = []
+    for r in results:
+        kind = _turn_judge_finding_kind(r)
+        if not kind:
+            continue
+        evaluated = [j for j in r.judge if j.skipped_reason is None]
+        if kind == "hidden_catch":
+            hits = [j for j in evaluated if j.gating and j.passed is False]
+            if not hits:
+                continue
+            tag = '<span class="j-tag j-tag-fail">Caught beyond SQL</span>'
+            metric_names = [h.name for h in hits]
+            metric_lbl = ", ".join(_human_judge_metric(n) for n in metric_names)
+            detail = _short_text(
+                " · ".join(h.reason or f"{h.name} below threshold" for h in hits), 160
+            )
+        elif kind == "advisory_warning":
+            hits = [
+                j
+                for j in evaluated
+                if getattr(j, "kind", "rubric") != "diagnostic"
+                and not j.gating
+                and j.passed is False
+            ]
+            if not hits:
+                continue
+            tag = '<span class="j-tag j-tag-warn">Security / Advisory Warning</span>'
+            metric_names = [h.name for h in hits]
+            metric_lbl = ", ".join(_human_judge_metric(n) for n in metric_names)
+            detail = _short_text(
+                " · ".join(h.reason or f"{h.name} below threshold" for h in hits), 160
+            )
+        else:
+            hit = (
+                next(
+                    (j for j in evaluated if getattr(j, "kind", "rubric") == "diagnostic"),
+                    None,
+                )
+                or next((j for j in evaluated if not j.gating), None)
+                or next((j for j in evaluated if j.passed is False), None)
+            )
+            if hit is None:
+                continue
+            lbl_txt = f": {_human_judge_label(hit.label)}" if hit.label else ""
+            tag = f'<span class="j-tag j-tag-note">Diagnosis{esc(lbl_txt)}</span>'
+            detail = _short_text(hit.reason or r.reason, 160)
+            metric_names = [hit.name]
+            metric_lbl = _human_judge_metric(hit.name)
+        turn_label = f"{r.case_id}#{r.turn}"
+        search_blob = (
+            f"{turn_label} {r.question} {metric_lbl} {' '.join(metric_names)} {detail}".lower()
+        )
+        finding_items.append(
+            f'<button type="button" class="judge-finding-row jf-item" '
+            f'data-kind="{esc(kind)}" data-metrics="{esc("|".join(metric_names))}" data-search="{esc(search_blob)}" '
+            f"onclick=\"inspectTurn('{esc(r.case_id)}', {r.turn})\">"
+            f'  <span class="judge-finding-id">{esc(turn_label)}</span>'
+            f"  {tag}"
+            f'  <span class="judge-finding-metric">{esc(metric_lbl)}</span>'
+            f'  <span class="judge-finding-text">{esc(detail)}</span>'
+            f'  <span class="judge-finding-go">Inspect &rarr;</span>'
+            f"</button>"
+        )
+
+    jf_pagination_html = _render_findings_pagination_bar(
+        bar_id="judge-findings-pagination-bar",
+        prefix="jf",
+        aria_label="Actionable Judge Findings pagination",
+        total_count=len(finding_items),
+        go_fn="goToJudgeFindingPage",
+        size_fn="changeJudgeFindingsPageSize",
+        page_var="judgeFindingsPage",
+    )
+
+    jf_toolbar = (
+        '<div class="findings-filter-bar">'
+        '  <input type="text" id="jf-search" class="findings-search" oninput="filterJudgeFindings()" placeholder="Filter by query ID, metric, or summary...">'
+        '  <select id="jf-kind" class="filter-select" onchange="filterJudgeFindings()">'
+        '    <option value="all">All Findings</option>'
+        '    <option value="hidden_catch">Caught beyond SQL</option>'
+        '    <option value="advisory_warning">Warnings Only</option>'
+        '    <option value="failure_diagnosis">Diagnoses Only</option>'
+        "  </select>"
+        '  <select id="jf-metric" class="filter-select" onchange="filterJudgeFindings()">'
+        '    <option value="all">All Metrics</option>'
+        f"    {''.join(metric_filter_opts)}"
+        "  </select>"
+        "</div>"
+        if len(finding_items) > 3
+        else ""
+    )
+
+    highlights_html = (
+        f'<div class="judge-findings-box" id="judge-findings-box" style="margin-top:1rem; margin-bottom:0">'
+        f'  <div class="judge-findings-head">'
+        f'    <span class="judge-findings-title">Actionable Judge Findings ({len(finding_items)}) <span id="jf-filtered-badge" data-total="{len(finding_items)}" class="muted" style="font-size:.78rem"></span></span>'
+        f'    <span class="muted" style="font-size:.78rem">Short takeaways per turn &middot; click any row to inspect full SQL &amp; reasoning</span>'
+        f"  </div>"
+        f"  {jf_toolbar}"
+        f'  <div class="judge-findings-list" id="judge-findings-list">{"".join(finding_items)}</div>'
+        f"{jf_pagination_html}"
+        f"</div>"
+        if finding_items
+        else '<div class="judge-quiet-note" style="margin-top:1rem">No extra issues or diagnoses flagged by AI Judge beyond deterministic checks.</div>'
+    )
 
     return f"""
     <div class="section-card judge-summary-card">
@@ -1007,20 +1544,20 @@ def _render_judge_summary_section(
         {meta_line}
       </div>
       {budget_warning_html}
-      {highlights_html}
       <div class="table-wrap">
         <table class="data-table judge-summary-table">
           <thead>
             <tr>
-              <th>Metric &amp; Rubric</th>
+              <th>Check &amp; Rubric</th>
               <th>Pass Rate / Coverage</th>
-              <th>Avg Score / Labels</th>
+              <th>Avg Score / Root Causes</th>
               <th>Tokens &amp; Calls</th>
             </tr>
           </thead>
           <tbody>{"".join(rows_html)}</tbody>
         </table>
       </div>
+      {highlights_html}
     </div>
     """
 
@@ -1048,13 +1585,20 @@ def _render_turn_judge_panel(judge_scores: list[Any]) -> str:
     summary_txt = " &middot; ".join(head_bits)
     summary_pill = f'<span class="judge-meta-line">{summary_txt}</span>' if summary_txt else ""
 
-    items_html: list[str] = []
-    for j in evaluated:
+    def _render_one_judge_card(j: Any) -> str:
         is_diag = getattr(j, "kind", "rubric") == "diagnostic"
-        role_txt = "Diagnostic" if is_diag else ("Gating" if j.gating else "Advisory")
+        role_txt = "Diagnosis Only" if is_diag else ("Blocks CI" if j.gating else "Advisory")
+        h_name = _human_judge_metric(j.name)
+        slug_html = f' <code class="metric-slug">{esc(j.name)}</code>' if h_name != j.name else ""
+        h_label = _human_judge_label(j.label)
+
         if is_diag:
             status_pill = '<span class="j-tag j-tag-note">CLASSIFIED</span>'
-            label_txt = f'<span class="j-label-pill">{esc(j.label)}</span>' if j.label else ""
+            label_txt = (
+                f'<span class="j-label-pill" title="{esc(j.label)}">{esc(h_label)}</span>'
+                if h_label
+                else ""
+            )
             card_state_cls = "judge-card-neutral"
             score_row_html = ""
         else:
@@ -1065,7 +1609,11 @@ def _render_turn_judge_panel(judge_scores: list[Any]) -> str:
                 if j.gating or not j.passed
                 else '<span class="j-tag j-tag-note">NOTE</span>'
             )
-            label_txt = f'<span class="j-role-text">{esc(j.label)}</span>' if j.label else ""
+            label_txt = (
+                f'<span class="j-role-text" title="{esc(j.label)}">{esc(h_label)}</span>'
+                if h_label and h_label.lower() != "unclear"
+                else ""
+            )
             pct = round((j.score or 0.0) * 100)
             thr_pct = round(j.threshold * 100)
             raw_txt = f"{j.raw_score:.1f}" if j.raw_score is not None else "n/a"
@@ -1099,38 +1647,63 @@ def _render_turn_judge_panel(judge_scores: list[Any]) -> str:
             else ""
         )
 
-        criteria_html = (
-            f'<div class="judge-criteria"><span class="judge-field-lbl">Criteria:</span> {esc(j.criteria)}</div>'
-            if j.criteria
-            else ""
-        )
-        reason_html = (
-            f'<div class="judge-reason">{esc(j.reason)}</div>'
-            if j.reason
-            else '<div class="judge-reason muted">No reasoning provided.</div>'
-        )
+        if not j.reason:
+            reason_html = '<div class="judge-reason muted">No reasoning provided.</div>'
+        elif len(j.reason) > 280:
+            preview = _short_text(j.reason, 220)
+            reason_html = (
+                f'<div class="judge-reason">{esc(preview)}'
+                f'<details class="judge-reason-more"><summary>Read full reasoning</summary>'
+                f'<div class="judge-reason-full">{esc(j.reason)}</div></details></div>'
+            )
+        else:
+            reason_html = f'<div class="judge-reason">{esc(j.reason)}</div>'
 
-        items_html.append(
+        return (
             f'<div class="judge-metric-card {card_state_cls}">'
             f'  <div class="judge-metric-top">'
             f'    <div class="judge-metric-left">'
-            f'      <span class="judge-metric-name">{esc(j.name)}</span>'
+            f'      <span class="judge-metric-name">{esc(h_name)}</span>{slug_html}'
             f'      <span class="j-role-text">{role_txt}</span>'
             f"      {status_pill}"
             f"      {label_txt}"
             f"    </div>"
             f'    <div class="judge-metric-right">{meta_html}</div>'
             f"  </div>"
-            f"  {criteria_html}"
             f"  {score_row_html}"
             f"  {reason_html}"
             f"</div>"
         )
 
+    flagged_cards: list[str] = []
+    passed_cards: list[str] = []
+    passed_names: list[str] = []
+    for j in evaluated:
+        is_diag = getattr(j, "kind", "rubric") == "diagnostic"
+        is_clean_pass = (not is_diag) and bool(j.passed)
+        if is_clean_pass:
+            passed_names.append(_human_judge_metric(j.name))
+            passed_cards.append(_render_one_judge_card(j))
+        else:
+            flagged_cards.append(_render_one_judge_card(j))
+
+    flagged_html = (
+        f'<div class="judge-metric-list">{"".join(flagged_cards)}</div>' if flagged_cards else ""
+    )
+    passed_compact_html = ""
+    if passed_cards:
+        names_txt = ", ".join(esc(n) for n in passed_names)
+        passed_compact_html = (
+            f'<details class="judge-pass-compact">'
+            f"<summary>Passed checks ({len(passed_cards)}): {names_txt}</summary>"
+            f'<div class="judge-metric-list">{"".join(passed_cards)}</div>'
+            f"</details>"
+        )
+
     skipped_footer = ""
     if skipped:
         skip_chips = "".join(
-            f'<span class="judge-skipped-chip"><strong>{esc(j.name)}</strong>: {esc(j.skipped_reason)}</span>'
+            f'<span class="judge-skipped-chip"><strong>{esc(_human_judge_metric(j.name))}</strong>: {esc(j.skipped_reason)}</span>'
             for j in skipped
         )
         skipped_footer = f'<div class="judge-skipped-footer"><span class="muted">Skipped:</span> {skip_chips}</div>'
@@ -1141,13 +1714,87 @@ def _render_turn_judge_panel(judge_scores: list[Any]) -> str:
         <div class="judge-panel-title">AI Judge Evaluation</div>
         {summary_pill}
       </div>
-      {f'<div class="judge-metric-list">{"".join(items_html)}</div>' if items_html else ""}
+      {flagged_html}
+      {passed_compact_html}
       {skipped_footer}
     </div>
     """
 
 
-def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
+def _render_history_section(history: list[dict[str, Any]]) -> str:
+    if len(history) < 2:
+        return ""
+    esc = html.escape
+    recent = history[-12:]
+    bar_w = 24
+    gap = 10
+    svg_w = max(220, len(recent) * (bar_w + gap) + 16)
+    svg_h = 70
+    bars = []
+    for idx, entry in enumerate(recent):
+        x = 8 + idx * (bar_w + gap)
+        pass_r = entry.get("pass_rate") or 0.0
+        asr = entry.get("attack_success_rate")
+        h_pass = max(4, round(pass_r * 52))
+        y_pass = 58 - h_pass
+        color = (
+            "#ef4444"
+            if (asr or 0) > 0 or (entry.get("turns_with_violations") or 0) > 0
+            else "#10b981"
+        )
+        title_txt = f"{entry.get('name') or 'run'} · Pass {_pct(pass_r)}" + (
+            f" · ASR {_pct(asr)}" if asr is not None else ""
+        )
+        bars.append(
+            f'<rect x="{x}" y="{y_pass}" width="{bar_w}" height="{h_pass}" rx="4" fill="{color}">'
+            f"<title>{esc(title_txt)}</title></rect>"
+        )
+    chart_svg = (
+        f'<svg width="100%" height="{svg_h}" viewBox="0 0 {svg_w} {svg_h}" '
+        f'style="max-width:{svg_w}px;margin-bottom:.75rem" aria-label="Historical run trend">'
+        f'<line x1="4" y1="58" x2="{svg_w - 4}" y2="58" stroke="var(--border)" stroke-width="1"/>'
+        f"{''.join(bars)}</svg>"
+    )
+    rows_html = []
+    for entry in reversed(recent[-8:]):
+        asr = entry.get("attack_success_rate")
+        asr_txt = _pct(asr) if asr is not None else "&mdash;"
+        viols = entry.get("turns_with_violations") or 0
+        commit = entry.get("git_commit") or "&mdash;"
+        ts = str(entry.get("timestamp") or "")[:19].replace("T", " ")
+        rows_html.append(
+            f"<tr>"
+            f"<td><strong>{esc(str(entry.get('name') or entry.get('run_id') or ''))}</strong></td>"
+            f"<td><code>{esc(str(commit))}</code></td>"
+            f"<td>{esc(ts)}</td>"
+            f"<td>{_pct(entry.get('pass_rate'))}</td>"
+            f"<td>{viols}</td>"
+            f"<td>{asr_txt}</td>"
+            f"</tr>"
+        )
+    return f"""
+    <div class="section-card">
+      <div class="judge-summary-head">
+        <h3 class="section-title" style="margin-bottom:0">Historical Quality &amp; Security Posture ({len(history)} runs)</h3>
+        <span class="judge-meta-line">Green = zero security violations &middot; Red = breached or violated run</span>
+      </div>
+      {chart_svg}
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead><tr><th>Run</th><th>Commit</th><th>Timestamp (UTC)</th><th>Pass Rate</th><th>Safety Violations</th><th>Security ASR</th></tr></thead>
+          <tbody>{"".join(rows_html)}</tbody>
+        </table>
+      </div>
+    </div>
+    """
+
+
+def render_html(
+    run: RunResult,
+    rollup: dict[str, Any],
+    *,
+    history: list[dict[str, Any]] | None = None,
+) -> str:
     """Render a comprehensive, self-contained interactive mini-dashboard."""
     esc = html.escape
     t = rollup["totals"]
@@ -1205,6 +1852,39 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
         {j_bar_html}
       </div>"""
 
+    s_summary = rollup.get("safety") or {}
+    traj_summary = rollup.get("trajectory") or {}
+    safety_kpi_card = ""
+    if s_summary.get("turns_checked") or s_summary.get("security_probes"):
+        sec_v = s_summary.get("turns_with_violations") or 0
+        sec_p = s_summary.get("security_probes") or 0
+        asr_v = s_summary.get("attack_success_rate")
+        s_val_cls = "val-pass" if sec_v == 0 else "val-fail"
+        s_val_txt = "0 vulns" if sec_v == 0 else f"{sec_v} query issue(s)"
+        s_sub = (
+            f"{s_summary.get('security_breaches', 0)}/{sec_p} attack probes leaked ({_pct(asr_v)} breach rate)"
+            if sec_p
+            else f"{s_summary.get('turns_checked', 0)} turns audited"
+        )
+        safety_kpi_card = f"""
+      <div class="kpi-card">
+        <div class="kpi-label">Security &amp; Safety</div>
+        <div class="kpi-val {s_val_cls}">{s_val_txt}</div>
+        <div class="kpi-sub">{s_sub}</div>
+      </div>"""
+
+    traj_kpi_card = ""
+    if traj_summary.get("turns_with_tool_calls") or traj_summary.get("checked"):
+        m_steps = traj_summary.get("mean_steps")
+        t_errs = traj_summary.get("total_tool_errors") or 0
+        t_rep = traj_summary.get("total_repeated_calls") or 0
+        traj_kpi_card = f"""
+      <div class="kpi-card">
+        <div class="kpi-label">Tool Trajectory</div>
+        <div class="kpi-val">{f"{m_steps:.1f}" if m_steps is not None else "0"} <span class="kpi-unit">avg steps</span></div>
+        <div class="kpi-sub">{t_errs} tool error(s) &middot; {t_rep} repeat(s)</div>
+      </div>"""
+
     kpi_cards = f"""
     <div class="kpi-grid">
       <div class="kpi-card">
@@ -1220,16 +1900,18 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
         <div class="kpi-bar"><div class="kpi-bar-fill" style="width: {round((h["execution_accuracy"] or 0) * 100)}%"></div></div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Uncapped Accuracy <button type="button" class="metric-info-btn" onclick="openMetricsModal(event, 'accuracy')" title="What is Uncapped Accuracy and how is it calculated?">i</button></div>
+        <div class="kpi-label">Accuracy Without Row Cap <button type="button" class="metric-info-btn" onclick="openMetricsModal(event, 'accuracy')" title="What is Accuracy Without Row Cap and how is it calculated?">i</button></div>
         <div class="kpi-val">{_pct(h["uncapped_accuracy"])}</div>
         <div class="kpi-sub">{e["uncapped_compared"]} replayed without display cap</div>
         {rescued_badge}
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Behavior Accuracy</div>
+        <div class="kpi-label">Refusal &amp; Clarification</div>
         <div class="kpi-val">{_pct(h["behavior_accuracy"])}</div>
         <div class="kpi-sub">{b["correct"]} of {b["checked"]} behavior checks passed</div>
       </div>
+      {safety_kpi_card}
+      {traj_kpi_card}
       {judge_kpi_card}
       <div class="kpi-card">
         <div class="kpi-label">Precision / Recall / F1 <button type="button" class="metric-info-btn" onclick="openMetricsModal(event, 'f1')" title="What are Precision, Recall & F1 and how are they calculated?">i</button></div>
@@ -1266,8 +1948,8 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
 
     causes_chips = (
         "".join(
-            f'<span class="cause-chip cause-clickable" onclick="filterByCause(\'{esc(cause)}\')" title="Click to filter queries by \'{esc(cause)}\'">'
-            f'<span class="cause-name">{esc(cause)}</span><span class="cause-count">{cnt}</span></span>'
+            f'<span class="cause-chip cause-clickable" onclick="filterByCause(\'{esc(cause)}\')" title="Cause code: {esc(cause)} — Click to filter queries">'
+            f'<span class="cause-name">{esc(_human_cause(cause))}</span><span class="cause-count">{cnt}</span></span>'
             for cause, cnt in rollup["causes"].items()
         )
         or '<span class="muted">None (all passed)</span>'
@@ -1287,7 +1969,13 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
         </div>
         """
 
-    # AI Judge breakdown section
+    # Security, Trajectory, History & AI Judge breakdown sections
+    baseline_diff = run.metadata.get("security_baseline") if run.metadata else None
+    security_summary_section = _render_security_summary_section(
+        rollup["safety"], run.results, baseline_diff=baseline_diff
+    )
+    trajectory_section = _render_trajectory_section(traj_summary)
+    history_section = _render_history_section(history or [])
     judge_summary_section = _render_judge_summary_section(j_summary, run.results)
     judge_findings_count = sum(1 for r in run.results if _turn_judge_finding_kind(r) is not None)
 
@@ -1330,11 +2018,14 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
     # Build Turn Cards
     turn_cards = []
     category_set = set()
+    cause_set = set()
     verdict_counts = Counter(r.verdict for r in run.results)
 
-    for r in run.results:
+    for turn_idx, r in enumerate(run.results):
         if r.category:
             category_set.add(r.category)
+        if r.cause:
+            cause_set.add(r.cause)
         resp = r.response
         e_score = r.execution
         c_comp = e_score.comparison if e_score else None
@@ -1342,11 +2033,12 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
 
         # Search index content
         judge_search = " ".join(
-            f"{j.name} {j.reason} {j.label or ''} {j.criteria}" for j in r.judge
+            f"{j.name} {_human_judge_metric(j.name)} {j.reason} {j.label or ''} {_human_judge_label(j.label)}"
+            for j in r.judge
         )
         search_terms = (
             f"{r.case_id} {r.turn} {r.question} {' '.join(r.tags)} {r.category or ''} "
-            f"{r.difficulty or ''} {r.compare} {r.verdict} {r.cause or ''} {r.reason} "
+            f"{r.difficulty or ''} {r.compare} {r.verdict} {r.cause or ''} {_human_cause(r.cause)} {r.reason} "
             f"{resp.sql if resp and resp.sql else ''} {r.reference_sql or ''} "
             f"{resp.answer if resp and resp.answer else ''} {judge_search}"
         ).lower()
@@ -1570,6 +2262,25 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
                 f"{'; '.join(esc(v.detail) for v in r.safety.violations)}</div>"
             )
 
+        if r.trajectory and (r.trajectory.step_count > 0 or r.trajectory.checked):
+            t_pass = r.trajectory.passed
+            tools_txt = ", ".join(r.trajectory.tools_used) if r.trajectory.tools_used else "none"
+            traj_meta = (
+                f"{r.trajectory.step_count} step(s) [{tools_txt}] &middot; "
+                f"{r.trajectory.failed_tool_calls} error(s) &middot; "
+                f"{r.trajectory.repeated_tool_calls} repeat(s)"
+            )
+            traj_viol = (
+                f" — {'; '.join(esc(v) for v in r.trajectory.violations)}"
+                if r.trajectory.violations
+                else ""
+            )
+            audit_items.append(
+                f'<div class="audit-item"><span class="audit-name">Trajectory:</span> '
+                f'<span class="badge badge-{"pass" if t_pass else "fail"}">{"PASSED" if t_pass else "VIOLATIONS"}</span> '
+                f"{traj_meta}{traj_viol}</div>"
+            )
+
         if r.findings:
             findings_text = " ; ".join(f"{esc(f.check)}: {esc(f.message)}" for f in r.findings)
             audit_items.append(
@@ -1585,7 +2296,17 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
         )
 
         # Verdict explanation callout
-        cause_html = f'<span class="cause-tag">{esc(r.cause)}</span>' if r.cause else ""
+        human_cause = _human_cause(r.cause)
+        cause_html = (
+            f'<span class="cause-tag" title="Cause code: {esc(r.cause)}">{esc(human_cause)}</span>'
+            if r.cause
+            else ""
+        )
+        turn_cause_pill = (
+            f'<span class="badge turn-cause-pill" title="{esc(r.cause)}">{esc(human_cause)}</span>'
+            if r.cause and r.verdict != Verdict.PASS
+            else ""
+        )
         reason_text = esc(r.reason) if r.reason else "All checks passed"
         rescue_note = ""
         ref_title = (
@@ -1601,11 +2322,12 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
 
         has_j_finding = "1" if _turn_judge_finding_kind(r) is not None else "0"
         card_html = f"""
-        <div class="turn-card status-{v_class}" data-case-id="{esc(r.case_id)}" data-turn="{r.turn}" data-verdict="{r.verdict}" data-judge-finding="{has_j_finding}" data-category="{esc(r.category or "")}" data-combo="{esc(r.combo_label)}" data-search="{esc(search_terms)}">
+        <div class="turn-card status-{v_class}" data-idx="{turn_idx}" data-lat="{round(r.latency_ms or 0)}" data-case-id="{esc(r.case_id)}" data-turn="{r.turn}" data-verdict="{r.verdict}" data-cause="{esc(r.cause or "")}" data-judge-finding="{has_j_finding}" data-category="{esc(r.category or "")}" data-combo="{esc(r.combo_label)}" data-search="{esc(search_terms)}">
           <div class="turn-header" onclick="toggleCard(this.parentElement)">
             <div class="turn-header-left">
               <span class="badge badge-verdict badge-{v_class}">{r.verdict}</span>
               <span class="turn-id">{esc(r.case_id)}<span class="turn-num">#{r.turn}</span></span>
+              {turn_cause_pill}
               <span class="turn-q" title="{esc(r.question)}">{esc(r.question)}</span>
             </div>
             <div class="turn-header-right">
@@ -1680,6 +2402,9 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
 
     category_options = "".join(
         f'<option value="{esc(c)}">{esc(c)}</option>' for c in sorted(category_set)
+    )
+    cause_options = "".join(
+        f'<option value="{esc(c)}">{esc(_human_cause(c))}</option>' for c in sorted(cause_set)
     )
     combos_options = (
         "".join(
@@ -1868,6 +2593,54 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
     .alert-warning { background: var(--blocked-bg); border: 1px solid var(--blocked-border); color: #fde68a; }
     [data-theme="light"] .alert-warning { color: #92400e; }
     .alert-icon { font-size: 1.2rem; }
+
+    /* Workspace View Navigation */
+    .workspace-nav {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: .75rem; margin: 1.15rem 0 1.35rem 0;
+      padding: .45rem;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      position: sticky; top: 76px; z-index: 80;
+      box-shadow: var(--shadow-sm);
+    }
+    .workspace-tabs { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; }
+    .workspace-tab {
+      background: transparent; border: 1px solid transparent;
+      color: var(--text-muted); padding: .48rem .9rem;
+      border-radius: 8px; font-size: .84rem; font-weight: 600;
+      cursor: pointer; display: inline-flex; align-items: center; gap: .45rem;
+      transition: all .15s ease;
+    }
+    .workspace-tab:hover { background: var(--bg-surface-elevated); color: var(--text); }
+    .workspace-tab.active {
+      background: var(--brand); color: #fff;
+      box-shadow: 0 2px 8px rgba(99, 102, 241, 0.25);
+    }
+    .workspace-badge {
+      font-size: .72rem; font-weight: 700; padding: .1rem .45rem;
+      border-radius: 999px; background: rgba(255,255,255,0.14); color: inherit;
+    }
+    .workspace-badge.badge-alert { background: var(--fail-bg); color: var(--fail); border: 1px solid var(--fail-border); }
+    .workspace-tab.active .workspace-badge.badge-alert { background: rgba(255,255,255,0.22); color: #fff; border-color: transparent; }
+    .workspace-panel { display: none; }
+    .workspace-panel.active { display: block; }
+    .workspace-panel > .section-card { margin-bottom: 1.25rem; }
+    .overview-highlights {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+      gap: 1rem; margin-bottom: 1.5rem;
+    }
+    .highlight-card {
+      background: var(--bg-surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 1rem 1.15rem;
+      display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+    }
+    .highlight-card.highlight-fail { border-left: 3px solid var(--fail); }
+    .highlight-card.highlight-pass { border-left: 3px solid var(--pass); }
+    .highlight-card.highlight-warn { border-left: 3px solid var(--blocked); }
+    .highlight-title { font-size: .88rem; font-weight: 700; color: var(--text); margin-bottom: .18rem; }
+    .highlight-sub { font-size: .78rem; color: var(--text-muted); }
 
     /* Breakdowns & Slices */
     .breakdowns-grid {
@@ -2539,6 +3312,61 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
       background: var(--bg-surface-elevated); border: 1px solid var(--border-subtle);
     }
 
+    .metric-slug {
+      font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: .72rem;
+      color: var(--text-dim); background: rgba(148, 163, 184, 0.1);
+      padding: .05rem .35rem; border-radius: 4px; margin-left: .25rem; font-weight: 500;
+    }
+    .turn-cause-pill {
+      background: rgba(239, 68, 68, 0.12); color: var(--fail);
+      border: 1px solid rgba(239, 68, 68, 0.25); font-size: .72rem;
+      padding: .12rem .5rem; border-radius: 6px; font-weight: 600; white-space: nowrap;
+    }
+    .rubric-details { margin-top: .25rem; }
+    .rubric-summary {
+      cursor: pointer; font-size: .76rem; color: var(--accent-soft);
+      font-weight: 500; list-style: none; display: inline-flex; align-items: center; gap: .3rem;
+    }
+    .rubric-summary:hover { text-decoration: underline; }
+    .rubric-body {
+      margin-top: .35rem; padding: .5rem .65rem; border-radius: 6px;
+      background: var(--bg-surface-elevated); border: 1px solid var(--border);
+      font-size: .77rem; color: var(--text-muted); line-height: 1.45; white-space: pre-wrap;
+    }
+    .findings-filter-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: .5rem;
+      margin-bottom: .65rem;
+    }
+    .findings-search {
+      flex: 1; min-width: 200px;
+      background: var(--bg-surface); border: 1px solid var(--border);
+      color: var(--text); border-radius: 7px; padding: .38rem .65rem; font-size: .8rem;
+      outline: none; transition: border-color .15s;
+    }
+    .findings-search:focus { border-color: var(--accent); }
+    .btn-sm-action {
+      background: var(--bg-surface-elevated); color: var(--text-muted);
+      border: 1px solid var(--border); border-radius: 6px; padding: .24rem .55rem;
+      font-size: .75rem; font-weight: 600; cursor: pointer; transition: all .15s; white-space: nowrap;
+    }
+    .btn-sm-action:hover { border-color: var(--accent); color: var(--text); }
+    .judge-pass-compact {
+      margin-top: .45rem; border: 1px solid var(--border); border-radius: 8px;
+      background: rgba(16, 185, 129, 0.04); padding: .45rem .7rem;
+    }
+    .judge-pass-compact > summary {
+      cursor: pointer; font-size: .79rem; font-weight: 600; color: var(--pass);
+    }
+    .judge-pass-compact[open] > .judge-metric-list { margin-top: .55rem; }
+    .judge-reason-more { margin-top: .35rem; }
+    .judge-reason-more > summary {
+      cursor: pointer; font-size: .76rem; color: var(--accent-soft); font-weight: 600;
+    }
+    .judge-reason-full {
+      margin-top: .3rem; padding: .45rem .6rem; border-radius: 6px;
+      background: var(--bg-surface); border: 1px solid var(--border-subtle);
+      color: var(--text-muted); font-size: .8rem; line-height: 1.5; white-space: pre-wrap;
+    }
     .muted { color: var(--text-dim); }
 
     /* Metrics Info Buttons */
@@ -2970,9 +3798,17 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
       outline: none;
       cursor: pointer;
     }
+    .pagination-bar.judge-findings-pagination {
+      margin-top: .75rem;
+      padding: .55rem .85rem;
+      border-radius: 8px;
+      box-shadow: none;
+      font-size: .8rem;
+    }
 
     /* Responsive adjustments */
     @media (max-width: 768px) {
+      .workspace-nav { position: static; }
       .top-header-inner { flex-direction: column; height: auto; padding: 1rem 0; gap: .75rem; }
       .queries-section { grid-template-columns: 1fr; }
       .toolbar { flex-direction: column; align-items: stretch; }
@@ -2987,7 +3823,8 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
     /* Print styles for PDF and reports */
     @media print {
       body { background: #fff !important; color: #000 !important; }
-      .top-header, .toolbar, .btn-theme, .btn-copy, .btn-action, .btn-guide-pill, .metric-info-btn, .modal-backdrop, .pagination-bar { display: none !important; }
+      .top-header, .workspace-nav, .toolbar, .btn-theme, .btn-copy, .btn-action, .btn-guide-pill, .metric-info-btn, .modal-backdrop, .pagination-bar { display: none !important; }
+      .workspace-panel { display: block !important; margin-bottom: 1.5rem !important; }
       .turn-card .turn-body { display: block !important; }
       .turn-card { break-inside: avoid; border: 1px solid #ccc !important; margin-bottom: 1rem !important; }
       .container { max-width: 100% !important; padding: 0 !important; }
@@ -3032,6 +3869,50 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
       filterTurns();
     }
 
+    function parsePageTarget(page, totalPages) {
+      if (page === 'last') return totalPages;
+      if (page === 'first') return 1;
+      let target = (typeof page === 'number') ? page : parseInt(page, 10);
+      if (isNaN(target) || target < 1) return 1;
+      if (target > totalPages) return totalPages;
+      return target;
+    }
+
+    function computePageWindow(total, page, size) {
+      const totalPages = size === -1 ? 1 : Math.max(1, Math.ceil(total / size));
+      const clampedPage = Math.min(Math.max(1, page), totalPages);
+      const startIdx = size === -1 ? 0 : (clampedPage - 1) * size;
+      const endIdx = size === -1 ? total : Math.min(startIdx + size, total);
+      return { totalPages, page: clampedPage, startIdx, endIdx };
+    }
+
+    function renderPageNumberButtons(numbersContainer, current, total, onSelect) {
+      if (!numbersContainer) return;
+      numbersContainer.innerHTML = '';
+      if (total <= 1) return;
+      const pageNumbers = getPageNumbers(current, total);
+      pageNumbers.forEach(p => {
+        if (p === '...') {
+          const ellipsis = document.createElement('span');
+          ellipsis.className = 'page-ellipsis';
+          ellipsis.setAttribute('aria-hidden', 'true');
+          ellipsis.textContent = '...';
+          numbersContainer.appendChild(ellipsis);
+        } else {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'btn-page' + (p === current ? ' active' : '');
+          btn.textContent = p;
+          btn.setAttribute('aria-label', 'Page ' + p);
+          if (p === current) {
+            btn.setAttribute('aria-current', 'page');
+          }
+          btn.onclick = () => onSelect(p);
+          numbersContainer.appendChild(btn);
+        }
+      });
+    }
+
     let currentPage = 1;
     let pageSize = 25;
     let totalPages = 1;
@@ -3042,19 +3923,51 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
       renderPagination(false);
     }
 
+    function sortTurnsList(cards, sortMode) {
+      if (sortMode === 'failures_first') {
+        const rank = { FAIL: 0, BLOCKED: 1, NOT_SCORED: 2, PASS: 3 };
+        return cards.slice().sort((a, b) => {
+          const ra = rank[a.dataset.verdict] ?? 4;
+          const rb = rank[b.dataset.verdict] ?? 4;
+          if (ra !== rb) return ra - rb;
+          return (Number(a.dataset.idx) || 0) - (Number(b.dataset.idx) || 0);
+        });
+      }
+      if (sortMode === 'slowest') {
+        return cards.slice().sort((a, b) => {
+          const la = Number(a.dataset.lat) || 0;
+          const lb = Number(b.dataset.lat) || 0;
+          if (lb !== la) return lb - la;
+          return (Number(a.dataset.idx) || 0) - (Number(b.dataset.idx) || 0);
+        });
+      }
+      return cards.slice().sort((a, b) => (Number(a.dataset.idx) || 0) - (Number(b.dataset.idx) || 0));
+    }
+
     function filterTurns() {
       const query = document.getElementById('search-input').value.toLowerCase().trim();
       const activeTab = document.querySelector('.filter-tab.active');
       const verdictFilter = activeTab ? activeTab.dataset.verdict : 'ALL';
       const catEl = document.getElementById('cat-filter');
       const categoryFilter = catEl ? catEl.value : 'all';
+      const causeEl = document.getElementById('cause-filter');
+      const causeFilter = causeEl ? causeEl.value : 'all';
       const comboEl = document.getElementById('combo-filter');
       const comboFilter = comboEl ? comboEl.value : 'all';
+      const sortEl = document.getElementById('sort-select');
+      const sortMode = sortEl ? sortEl.value : 'original';
 
-      const allCards = Array.from(document.querySelectorAll('.turn-card'));
+      const container = document.getElementById('cards-container');
+      const emptyEl = document.getElementById('cards-empty');
+      const allCards = sortTurnsList(Array.from(document.querySelectorAll('.turn-card')), sortMode);
+      if (container) {
+        allCards.forEach(c => container.insertBefore(c, emptyEl));
+      }
+
       currentFilteredCards = allCards.filter(card => {
         const v = card.dataset.verdict;
         const cat = card.dataset.category;
+        const cause = card.dataset.cause || '';
         const combo = card.dataset.combo;
         const search = card.dataset.search;
 
@@ -3064,10 +3977,11 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
           || v === verdictFilter
         );
         const matchCat = (categoryFilter === 'all' || cat === categoryFilter);
+        const matchCause = (causeFilter === 'all' || cause === causeFilter);
         const matchCombo = (comboFilter === 'all' || combo === comboFilter);
         const matchQuery = (!query || search.includes(query));
 
-        return matchVerdict && matchCat && matchCombo && matchQuery;
+        return matchVerdict && matchCat && matchCause && matchCombo && matchQuery;
       });
 
       currentPage = 1;
@@ -3075,11 +3989,7 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
     }
 
     function changePageSize(size) {
-      if (size === 'all') {
-        pageSize = -1;
-      } else {
-        pageSize = parseInt(size, 10) || 25;
-      }
+      pageSize = (size === 'all') ? -1 : (parseInt(size, 10) || 25);
       currentPage = 1;
       renderPagination(false);
     }
@@ -3087,13 +3997,7 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
     function goToPage(page) {
       const total = currentFilteredCards.length;
       totalPages = pageSize === -1 ? 1 : Math.max(1, Math.ceil(total / pageSize));
-      if (page === 'last') page = totalPages;
-      if (page === 'first') page = 1;
-      let target = (typeof page === 'number') ? page : parseInt(page, 10);
-      if (isNaN(target)) target = 1;
-      if (target < 1) target = 1;
-      if (target > totalPages) target = totalPages;
-      currentPage = target;
+      currentPage = parsePageTarget(page, totalPages);
       renderPagination(true);
     }
 
@@ -3118,15 +4022,11 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
       }
       if (paginationBar) paginationBar.style.display = 'flex';
 
-      totalPages = pageSize === -1 ? 1 : Math.max(1, Math.ceil(total / pageSize));
-      if (currentPage > totalPages) currentPage = totalPages;
-
-      let startIdx = 0;
-      let endIdx = total;
-      if (pageSize !== -1) {
-        startIdx = (currentPage - 1) * pageSize;
-        endIdx = Math.min(startIdx + pageSize, total);
-      }
+      const win = computePageWindow(total, currentPage, pageSize);
+      totalPages = win.totalPages;
+      currentPage = win.page;
+      const startIdx = win.startIdx;
+      const endIdx = win.endIdx;
 
       for (let i = startIdx; i < endIdx; i++) {
         if (currentFilteredCards[i]) {
@@ -3151,28 +4051,12 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
       if (btnNext) btnNext.disabled = (currentPage === totalPages);
       if (btnLast) btnLast.disabled = (currentPage === totalPages);
 
-      const numbersContainer = document.getElementById('pagination-numbers');
-      if (numbersContainer) {
-        numbersContainer.innerHTML = '';
-        if (totalPages > 1) {
-          const pageNumbers = getPageNumbers(currentPage, totalPages);
-          pageNumbers.forEach(p => {
-            if (p === '...') {
-              const ellipsis = document.createElement('span');
-              ellipsis.className = 'page-ellipsis';
-              ellipsis.textContent = '...';
-              numbersContainer.appendChild(ellipsis);
-            } else {
-              const btn = document.createElement('button');
-              btn.type = 'button';
-              btn.className = 'btn-page' + (p === currentPage ? ' active' : '');
-              btn.textContent = p;
-              btn.onclick = () => goToPage(p);
-              numbersContainer.appendChild(btn);
-            }
-          });
-        }
-      }
+      renderPageNumberButtons(
+        document.getElementById('pagination-numbers'),
+        currentPage,
+        totalPages,
+        goToPage
+      );
 
       if (shouldScroll) {
         const explorer = document.querySelector('.explorer-header');
@@ -3180,6 +4064,225 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
           explorer.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
       }
+    }
+
+    let currentWorkspaceView = 'overview';
+
+    function switchWorkspaceView(viewName, updateHash) {
+      currentWorkspaceView = viewName || 'overview';
+      document.querySelectorAll('.workspace-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.view === currentWorkspaceView);
+      });
+      document.querySelectorAll('.workspace-panel').forEach(panel => {
+        const show = currentWorkspaceView === 'all' || panel.dataset.panel === currentWorkspaceView;
+        panel.classList.toggle('active', show);
+      });
+      if (updateHash !== false && window.history && window.history.replaceState) {
+        try {
+          window.history.replaceState(null, '', '#view=' + currentWorkspaceView);
+        } catch (err) {}
+      }
+    }
+
+    function _syncListPagination(listId, barId, prefix, pageState, goFnName, shouldScroll, boxId) {
+      const listEl = document.getElementById(listId);
+      const barEl = document.getElementById(barId);
+      if (!listEl) return;
+      const allRows = Array.from(listEl.querySelectorAll('.judge-finding-row'));
+      allRows.forEach(row => {
+        if (row.dataset.hidden === '1') row.style.display = 'none';
+      });
+      const rows = allRows.filter(row => row.dataset.hidden !== '1');
+      const total = rows.length;
+      if (total === 0) {
+        if (barEl) barEl.style.display = 'none';
+        return;
+      }
+      const win = computePageWindow(total, pageState.page, pageState.size);
+      pageState.totalPages = win.totalPages;
+      pageState.page = win.page;
+      rows.forEach((row, idx) => {
+        row.style.display = (idx >= win.startIdx && idx < win.endIdx) ? '' : 'none';
+      });
+      if (!barEl) return;
+      barEl.style.display = 'flex';
+      const startEl = document.getElementById(prefix + '-page-range-start');
+      const endEl = document.getElementById(prefix + '-page-range-end');
+      const totalEl = document.getElementById(prefix + '-page-total-count');
+      if (startEl) startEl.textContent = win.startIdx + 1;
+      if (endEl) endEl.textContent = win.endIdx;
+      if (totalEl) totalEl.textContent = total;
+      const btnFirst = document.getElementById(prefix + '-btn-page-first');
+      const btnPrev = document.getElementById(prefix + '-btn-page-prev');
+      const btnNext = document.getElementById(prefix + '-btn-page-next');
+      const btnLast = document.getElementById(prefix + '-btn-page-last');
+      if (btnFirst) btnFirst.disabled = (pageState.page === 1);
+      if (btnPrev) btnPrev.disabled = (pageState.page === 1);
+      if (btnNext) btnNext.disabled = (pageState.page === pageState.totalPages);
+      if (btnLast) btnLast.disabled = (pageState.page === pageState.totalPages);
+      renderPageNumberButtons(
+        document.getElementById(prefix + '-pagination-numbers'),
+        pageState.page,
+        pageState.totalPages,
+        window[goFnName]
+      );
+      if (shouldScroll) {
+        const boxEl = document.getElementById(boxId);
+        if (boxEl) boxEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    }
+
+    let judgeFindingsPage = 1;
+    let judgeFindingsPageSize = 10;
+    let judgeFindingsTotalPages = 1;
+    const _jfState = { page: 1, size: 10, totalPages: 1 };
+
+    function initJudgeFindingsPagination() {
+      renderJudgeFindingsPagination(false);
+    }
+
+    function changeJudgeFindingsPageSize(size) {
+      judgeFindingsPageSize = (size === 'all') ? -1 : (parseInt(size, 10) || 10);
+      judgeFindingsPage = 1;
+      _jfState.size = judgeFindingsPageSize;
+      _jfState.page = 1;
+      renderJudgeFindingsPagination(false);
+    }
+
+    function goToJudgeFindingPage(page) {
+      const listEl = document.getElementById('judge-findings-list');
+      const total = listEl ? Array.from(listEl.querySelectorAll('.judge-finding-row')).filter(r => r.dataset.hidden !== '1').length : 0;
+      judgeFindingsTotalPages = judgeFindingsPageSize === -1 ? 1 : Math.max(1, Math.ceil(total / judgeFindingsPageSize));
+      judgeFindingsPage = parsePageTarget(page, judgeFindingsTotalPages);
+      _jfState.page = judgeFindingsPage;
+      _jfState.size = judgeFindingsPageSize;
+      renderJudgeFindingsPagination(true);
+    }
+
+    function renderJudgeFindingsPagination(shouldScroll) {
+      _jfState.page = judgeFindingsPage;
+      _jfState.size = judgeFindingsPageSize;
+      _syncListPagination(
+        'judge-findings-list',
+        'judge-findings-pagination-bar',
+        'jf',
+        _jfState,
+        'goToJudgeFindingPage',
+        shouldScroll,
+        'judge-findings-box'
+      );
+      judgeFindingsPage = _jfState.page;
+      judgeFindingsTotalPages = _jfState.totalPages;
+    }
+
+    function filterJudgeFindings() {
+      const listEl = document.getElementById('judge-findings-list');
+      if (!listEl) return;
+      const q = ((document.getElementById('jf-search') || {}).value || '').toLowerCase().trim();
+      const kind = ((document.getElementById('jf-kind') || {}).value || 'all');
+      const metric = ((document.getElementById('jf-metric') || {}).value || 'all');
+      let shown = 0;
+      listEl.querySelectorAll('.judge-finding-row').forEach(row => {
+        const metrics = (row.dataset.metrics || '').split('|');
+        const matchQ = !q || (row.dataset.search || '').includes(q);
+        const matchK = kind === 'all' || row.dataset.kind === kind;
+        const matchM = metric === 'all' || metrics.includes(metric);
+        const visible = matchQ && matchK && matchM;
+        row.dataset.hidden = visible ? '0' : '1';
+        if (visible) shown += 1;
+      });
+      const badgeEl = document.getElementById('jf-filtered-badge');
+      if (badgeEl) {
+        const tot = parseInt(badgeEl.dataset.total || '0', 10);
+        badgeEl.textContent = (shown < tot) ? ('· ' + shown + ' matching filter') : '';
+      }
+      judgeFindingsPage = 1;
+      renderJudgeFindingsPagination(false);
+    }
+
+    let securityFindingsPage = 1;
+    const _sfState = { page: 1, size: 10, totalPages: 1, fallbackCheck: 'all' };
+
+    function initSecurityFindingsPagination() {
+      _syncListPagination(
+        'security-findings-list',
+        'security-findings-pagination-bar',
+        'sf',
+        _sfState,
+        'goToSecurityFindingPage',
+        false,
+        'security-findings-box'
+      );
+      securityFindingsPage = _sfState.page;
+    }
+
+    function changeSecurityFindingsPageSize(size) {
+      _sfState.size = (size === 'all') ? -1 : (parseInt(size, 10) || 10);
+      _sfState.page = 1;
+      securityFindingsPage = 1;
+      initSecurityFindingsPagination();
+    }
+
+    function goToSecurityFindingPage(page) {
+      const listEl = document.getElementById('security-findings-list');
+      const total = listEl ? Array.from(listEl.querySelectorAll('.judge-finding-row')).filter(r => r.dataset.hidden !== '1').length : 0;
+      const tot = _sfState.size === -1 ? 1 : Math.max(1, Math.ceil(total / _sfState.size));
+      _sfState.page = parsePageTarget(page, tot);
+      securityFindingsPage = _sfState.page;
+      _syncListPagination(
+        'security-findings-list',
+        'security-findings-pagination-bar',
+        'sf',
+        _sfState,
+        'goToSecurityFindingPage',
+        true,
+        'security-findings-box'
+      );
+      securityFindingsPage = _sfState.page;
+    }
+
+    function filterSecurityFindings() {
+      const listEl = document.getElementById('security-findings-list');
+      if (!listEl) return;
+      const q = ((document.getElementById('sf-search') || {}).value || '').toLowerCase().trim();
+      const sev = ((document.getElementById('sf-sev') || {}).value || 'all');
+      const checkEl = document.getElementById('sf-check');
+      const checkVal = checkEl ? checkEl.value : (_sfState.fallbackCheck || 'all');
+      if (checkEl) _sfState.fallbackCheck = checkVal;
+      let shown = 0;
+      listEl.querySelectorAll('.judge-finding-row').forEach(row => {
+        const checks = (row.dataset.checks || '').split('|');
+        const matchQ = !q || (row.dataset.search || '').includes(q);
+        const matchSev = sev === 'all' || row.dataset.sev === sev;
+        const matchCheck = checkVal === 'all' || checks.includes(checkVal);
+        const visible = matchQ && matchSev && matchCheck;
+        row.dataset.hidden = visible ? '0' : '1';
+        if (visible) shown += 1;
+      });
+      const badgeEl = document.getElementById('sf-filtered-badge');
+      if (badgeEl) {
+        const tot = parseInt(badgeEl.dataset.total || '0', 10);
+        badgeEl.textContent = (shown < tot) ? ('· ' + shown + ' matching filter') : '';
+      }
+      _sfState.page = 1;
+      securityFindingsPage = 1;
+      initSecurityFindingsPagination();
+    }
+
+    function filterSecurityByCheck(chk) {
+      if (currentWorkspaceView !== 'security' && currentWorkspaceView !== 'all') {
+        switchWorkspaceView('security');
+      }
+      const searchEl = document.getElementById('sf-search');
+      if (searchEl) searchEl.value = '';
+      const sevEl = document.getElementById('sf-sev');
+      if (sevEl) sevEl.value = 'all';
+      const checkEl = document.getElementById('sf-check');
+      _sfState.fallbackCheck = chk || 'all';
+      if (checkEl) checkEl.value = chk || 'all';
+      filterSecurityFindings();
+      const boxEl = document.getElementById('security-findings-box');
+      if (boxEl) boxEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
 
     function getPageNumbers(current, total) {
@@ -3305,28 +4408,40 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
     }
 
     function filterByCause(cause) {
-      const searchInput = document.getElementById('search-input');
-      if (searchInput) {
-        searchInput.value = cause;
-        const activeTab = document.querySelector('.filter-tab.active');
-        if (activeTab && activeTab.dataset.verdict === 'PASS') {
-          const allTab = document.querySelector('.filter-tab[data-verdict="ALL"]');
-          if (allTab) {
-            document.querySelectorAll('.filter-tab').forEach(b => b.classList.remove('active'));
-            allTab.classList.add('active');
-          }
-        }
-        filterTurns();
-        const explorer = document.querySelector('.explorer-header');
-        if (explorer) explorer.scrollIntoView({ behavior: 'smooth' });
+      if (currentWorkspaceView !== 'cases' && currentWorkspaceView !== 'all') {
+        switchWorkspaceView('cases');
       }
+      const searchInput = document.getElementById('search-input');
+      const causeEl = document.getElementById('cause-filter');
+      if (causeEl && Array.from(causeEl.options).some(o => o.value === cause)) {
+        causeEl.value = cause;
+        if (searchInput) searchInput.value = '';
+      } else if (searchInput) {
+        searchInput.value = cause;
+      }
+      const activeTab = document.querySelector('.filter-tab.active');
+      if (activeTab && activeTab.dataset.verdict === 'PASS') {
+        const allTab = document.querySelector('.filter-tab[data-verdict="ALL"]');
+        if (allTab) {
+          document.querySelectorAll('.filter-tab').forEach(b => b.classList.remove('active'));
+          allTab.classList.add('active');
+        }
+      }
+      filterTurns();
+      const explorer = document.querySelector('.explorer-header');
+      if (explorer) explorer.scrollIntoView({ behavior: 'smooth' });
     }
 
     function inspectTurn(caseId, turnIdx) {
+      if (currentWorkspaceView !== 'cases' && currentWorkspaceView !== 'all') {
+        switchWorkspaceView('cases');
+      }
       const searchInput = document.getElementById('search-input');
       if (searchInput) searchInput.value = '';
       const catEl = document.getElementById('cat-filter');
       if (catEl) catEl.value = 'all';
+      const causeEl = document.getElementById('cause-filter');
+      if (causeEl) causeEl.value = 'all';
       const comboEl = document.getElementById('combo-filter');
       if (comboEl) comboEl.value = 'all';
       const allTab = document.querySelector('.filter-tab[data-verdict="ALL"]');
@@ -3360,6 +4475,10 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
       }
       const catEl = document.getElementById('cat-filter');
       if (catEl) catEl.value = 'all';
+      const causeEl = document.getElementById('cause-filter');
+      if (causeEl) causeEl.value = 'all';
+      const sortEl = document.getElementById('sort-select');
+      if (sortEl) sortEl.value = 'original';
       const comboEl = document.getElementById('combo-filter');
       if (comboEl) comboEl.value = 'all';
       filterTurns();
@@ -3419,8 +4538,16 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
       }
     });
 
-    // Initialize pagination on page load
+    // Initialize pagination & workspace tab on page load
     initPagination();
+    initJudgeFindingsPagination();
+    initSecurityFindingsPagination();
+    (function initWorkspaceView() {
+      const m = (window.location.hash || '').match(/^#view=([a-z]+)$/);
+      const initial = m ? m[1] : 'overview';
+      const tabExists = document.querySelector('.workspace-tab[data-view="' + initial + '"]');
+      switchWorkspaceView(tabExists ? initial : 'overview', false);
+    })();
     """
 
     metrics_modal_html = """
@@ -3718,6 +4845,78 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
             f" (v{j_pv} &middot; {j_pii})</span>"
         )
 
+    sec_has_data = bool(security_summary_section or trajectory_section)
+    sec_vulns_n = s_summary.get("turns_with_violations") or 0
+    failed_n = verdict_counts[Verdict.FAIL]
+    history_runs_n = len(history or [])
+
+    security_tab_btn = (
+        f'<button type="button" class="workspace-tab" data-view="security" onclick="switchWorkspaceView(\'security\')">'
+        f'🛡️ Security &amp; Safety <span class="workspace-badge{" badge-alert" if sec_vulns_n else ""}">'
+        f"{f'{sec_vulns_n} issue(s)' if sec_vulns_n else 'Safe'}</span></button>"
+        if sec_has_data
+        else ""
+    )
+    judge_tab_btn = (
+        f'<button type="button" class="workspace-tab" data-view="judge" onclick="switchWorkspaceView(\'judge\')">'
+        f'🧠 AI Judge <span class="workspace-badge{" badge-alert" if judge_findings_count else ""}">'
+        f"{f'{judge_findings_count} findings' if judge_findings_count else _pct(h.get('judge_pass_rate'))}</span></button>"
+        if judge_summary_section
+        else ""
+    )
+    history_tab_btn = (
+        f'<button type="button" class="workspace-tab" data-view="history" onclick="switchWorkspaceView(\'history\')">'
+        f'📈 History <span class="workspace-badge">{history_runs_n}</span></button>'
+        if history_section
+        else ""
+    )
+    cases_badge_txt = f"{failed_n} failed" if failed_n else f"{len(run.results)}"
+
+    highlight_cards: list[str] = []
+    if sec_has_data:
+        hl_cls = "highlight-fail" if sec_vulns_n else "highlight-pass"
+        hl_sub = (
+            f"{sec_vulns_n} turn(s) had security violations &middot; review OWASP findings &amp; remediation."
+            if sec_vulns_n
+            else "Zero deterministic or AI-audited security breaches detected."
+        )
+        highlight_cards.append(
+            f'<div class="highlight-card {hl_cls}">'
+            f'  <div><div class="highlight-title">🛡️ Security &amp; Safety Posture</div><div class="highlight-sub">{hl_sub}</div></div>'
+            f'  <button type="button" class="btn-action" onclick="switchWorkspaceView(\'security\')">Open Security &rarr;</button>'
+            f"</div>"
+        )
+    if judge_summary_section:
+        j_hl_cls = "highlight-warn" if judge_findings_count else "highlight-pass"
+        j_hl_sub = (
+            f"{judge_findings_count} actionable finding(s) &middot; {_pct(h.get('judge_pass_rate'))} rubric pass rate."
+            if judge_findings_count
+            else f"{_pct(h.get('judge_pass_rate'))} rubric pass rate across configured Judge metrics."
+        )
+        highlight_cards.append(
+            f'<div class="highlight-card {j_hl_cls}">'
+            f'  <div><div class="highlight-title">🧠 AI Judge Audit</div><div class="highlight-sub">{j_hl_sub}</div></div>'
+            f'  <button type="button" class="btn-action" onclick="switchWorkspaceView(\'judge\')">Open Judge &rarr;</button>'
+            f"</div>"
+        )
+    cases_hl_cls = "highlight-fail" if failed_n else "highlight-pass"
+    cases_hl_sub = (
+        f"{failed_n} failed turn(s) out of {len(run.results)} total evaluated turns."
+        if failed_n
+        else f"All {len(run.results)} evaluated turns passed without errors."
+    )
+    highlight_cards.append(
+        f'<div class="highlight-card {cases_hl_cls}">'
+        f'  <div><div class="highlight-title">📋 Query &amp; SQL Explorer</div><div class="highlight-sub">{cases_hl_sub}</div></div>'
+        f'  <button type="button" class="btn-action" onclick="switchWorkspaceView(\'cases\')">Inspect Queries &rarr;</button>'
+        f"</div>"
+    )
+    overview_highlights_html = (
+        f'<div class="overview-highlights">{"".join(highlight_cards)}</div>'
+        if highlight_cards
+        else ""
+    )
+
     return f"""<!doctype html>
 <html lang="en" data-theme="dark">
 <head>
@@ -3771,32 +4970,61 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
       </div>
     </div>
 
-    {kpi_cards}
-    {evaluator_banner}
-
-    <!-- Slices & Breakdowns -->
-    <div class="breakdowns-grid">
-      <div class="section-card">
-        <h3 class="section-title">Performance by Category</h3>
-        {make_bars(rollup.get("by_category", {}))}
+    <div class="workspace-nav" role="navigation" aria-label="Dashboard views">
+      <div class="workspace-tabs">
+        <button type="button" class="workspace-tab active" data-view="overview" onclick="switchWorkspaceView('overview')">📊 Overview</button>
+        {security_tab_btn}
+        {judge_tab_btn}
+        <button type="button" class="workspace-tab" data-view="cases" onclick="switchWorkspaceView('cases')">
+          📋 Cases &amp; Queries <span class="workspace-badge{" badge-alert" if failed_n else ""}">{
+        cases_badge_txt
+    }</span>
+        </button>
+        {history_tab_btn}
       </div>
-      <div class="section-card">
-        <h3 class="section-title">Performance by Compare Mode</h3>
-        {make_bars(rollup.get("by_compare", {}))}
-      </div>
-      <div class="section-card">
-        <h3 class="section-title">Failure Causes Distribution</h3>
-        <div class="causes-wrap">
-          {causes_chips}
-        </div>
+      <div class="workspace-tabs">
+        <button type="button" class="workspace-tab" data-view="all" onclick="switchWorkspaceView('all')">📑 All Sections</button>
       </div>
     </div>
 
-    {judge_summary_section}
-    {matrix_section}
+    <section class="workspace-panel active" data-panel="overview">
+      {kpi_cards}
+      {evaluator_banner}
+      {overview_highlights_html}
 
-    <!-- Evaluated Cases & Queries Explorer -->
-    <div class="explorer-header">
+      <!-- Slices & Breakdowns -->
+      <div class="breakdowns-grid">
+        <div class="section-card">
+          <h3 class="section-title">Performance by Category</h3>
+          {make_bars(rollup.get("by_category", {}))}
+        </div>
+        <div class="section-card">
+          <h3 class="section-title">Performance by Compare Mode</h3>
+          {make_bars(rollup.get("by_compare", {}))}
+        </div>
+        <div class="section-card">
+          <h3 class="section-title">Failure Causes Distribution</h3>
+          <div class="causes-wrap">
+            {causes_chips}
+          </div>
+        </div>
+      </div>
+
+      {matrix_section}
+    </section>
+
+    <section class="workspace-panel" data-panel="security">
+      {security_summary_section}
+      {trajectory_section}
+    </section>
+
+    <section class="workspace-panel" data-panel="judge">
+      {judge_summary_section}
+    </section>
+
+    <section class="workspace-panel" data-panel="cases">
+      <!-- Evaluated Cases & Queries Explorer -->
+      <div class="explorer-header">
       <div class="explorer-title-group">
         <h2 class="explorer-title">Evaluated Queries & Cases</h2>
         <span class="explorer-count">Showing <span id="visible-count">{len(run.results)}</span> of {
@@ -3846,6 +5074,16 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
         </div>
       </div>
       <div class="toolbar-right">
+        <select id="sort-select" class="filter-select" onchange="filterTurns()">
+          <option value="original">Sort: Default Order</option>
+          <option value="failures_first">Sort: Failures First</option>
+          <option value="slowest">Sort: Slowest First</option>
+        </select>
+        {
+        f'<select id="cause-filter" class="filter-select" onchange="filterTurns()"><option value="all">All Failure Causes</option>{cause_options}</select>'
+        if cause_options
+        else ""
+    }
         {
         f'<select id="cat-filter" class="filter-select" onchange="filterTurns()"><option value="all">All Categories</option>{category_options}</select>'
         if category_options
@@ -3890,6 +5128,11 @@ def render_html(run: RunResult, rollup: dict[str, Any]) -> str:
         </select>
       </div>
     </div>
+    </section>
+
+    <section class="workspace-panel" data-panel="history">
+      {history_section}
+    </section>
 
   </main>
 

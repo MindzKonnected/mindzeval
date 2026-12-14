@@ -21,7 +21,7 @@ AdapterCallable = Callable[..., Awaitable[dict[str, Any]]]
 InputBuilder = Callable[..., Any]
 OutputExtractor = Callable[[Any], Mapping[str, Any] | AgentResponse | str]
 
-_DEFAULT_SQL_TOOLS: tuple[str, ...] = ("sql_db_query", "run_sql", "execute_sql", "run_films_sql")
+_DEFAULT_SQL_TOOLS: tuple[str, ...] = ("sql_db_query", "run_sql", "execute_sql", "query_sql")
 _SQL_ARG_KEYS: tuple[str, ...] = ("query", "sql", "statement", "command")
 _TEXT_ATTRS: tuple[str, ...] = ("content", "text", "raw", "response", "output")
 
@@ -212,6 +212,107 @@ def _extract_sql_from_steps(steps: Any, tool_names: tuple[str, ...]) -> str | No
             if candidate is not None:
                 sql = candidate
     return sql
+
+
+def _normalize_tool_args(args: Any) -> dict[str, Any]:
+    if isinstance(args, Mapping):
+        return dict(args)
+    if isinstance(args, str):
+        stripped = args.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, Mapping):
+                    return dict(parsed)
+            except ValueError:
+                pass
+        return {"input": stripped} if stripped else {}
+    return {}
+
+
+def _extract_tool_calls_from_steps(steps: Any) -> list[dict[str, Any]] | None:
+    """Extract normalized ``ToolCall`` dicts from LangChain-style ``intermediate_steps``."""
+    if not isinstance(steps, Sequence) or isinstance(steps, (str, bytes)):
+        return None
+    calls: list[dict[str, Any]] = []
+    for step in steps:
+        if not isinstance(step, Sequence) or isinstance(step, (str, bytes)) or len(step) < 1:
+            continue
+        action = step[0]
+        obs = step[1] if len(step) > 1 else None
+        if isinstance(action, Mapping):
+            tool_name = action.get("tool") or action.get("name")
+            tool_input = action.get("tool_input") if "tool_input" in action else action.get("input")
+        else:
+            tool_name = getattr(action, "tool", None) or getattr(action, "name", None)
+            tool_input = getattr(action, "tool_input", None)
+            if tool_input is None:
+                tool_input = getattr(action, "args", None)
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            continue
+        obs_str = str(obs) if obs is not None else ""
+        err: str | None = None
+        if isinstance(obs, Exception):
+            err = f"{type(obs).__name__}: {obs}"
+        elif obs_str.lower().startswith(("error:", "exception:", "sqlite3.", "sqlalchemy.")):
+            err = obs_str[:200]
+        calls.append(
+            {
+                "name": tool_name.strip(),
+                "arguments": _normalize_tool_args(tool_input),
+                "error": err,
+            }
+        )
+    return calls or None
+
+
+def _extract_tool_calls_from_messages(messages: Any) -> list[dict[str, Any]] | None:
+    """Extract normalized ``ToolCall`` dicts from LangGraph/LangChain chat messages."""
+    if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)):
+        return None
+    calls: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+    for msg in messages:
+        tool_calls = (
+            msg.get("tool_calls") if isinstance(msg, Mapping) else getattr(msg, "tool_calls", None)
+        )
+        if isinstance(tool_calls, Sequence):
+            for call in tool_calls:
+                name = (
+                    call.get("name") if isinstance(call, Mapping) else getattr(call, "name", None)
+                )
+                args = (
+                    call.get("args") if isinstance(call, Mapping) else getattr(call, "args", None)
+                )
+                if args is None and isinstance(call, Mapping):
+                    args = call.get("arguments")
+                call_id = call.get("id") if isinstance(call, Mapping) else getattr(call, "id", None)
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                entry: dict[str, Any] = {
+                    "name": name.strip(),
+                    "arguments": _normalize_tool_args(args),
+                    "error": None,
+                }
+                calls.append(entry)
+                if isinstance(call_id, str) and call_id:
+                    by_id[call_id] = entry
+        msg_type = msg.get("type") if isinstance(msg, Mapping) else getattr(msg, "type", None)
+        msg_role = msg.get("role") if isinstance(msg, Mapping) else getattr(msg, "role", None)
+        if msg_type == "tool" or msg_role == "tool":
+            tc_id = (
+                msg.get("tool_call_id")
+                if isinstance(msg, Mapping)
+                else getattr(msg, "tool_call_id", None)
+            )
+            status = msg.get("status") if isinstance(msg, Mapping) else getattr(msg, "status", None)
+            content = _extract_text(msg) or ""
+            target = by_id.get(tc_id) if isinstance(tc_id, str) else None
+            if target is not None and (
+                status == "error" or content.lower().startswith(("error:", "exception:"))
+            ):
+                target["error"] = content[:200]
+    return calls or None
 
 
 def _extract_sql_from_messages(messages: Any, tool_names: tuple[str, ...]) -> str | None:
@@ -418,6 +519,7 @@ def langgraph_adapter(
         if not isinstance(sql, str) or not sql.strip():
             sql = _extract_sql_from_messages(messages, query_tools)
         rows, cols = _coerce_rows(mapping.get(rows_key), mapping.get(columns_key))
+        tool_calls = mapping.get("tool_calls") or _extract_tool_calls_from_messages(messages)
 
         payload: dict[str, Any] = {
             "answer": text,
@@ -427,6 +529,7 @@ def langgraph_adapter(
             "status": mapping.get(status_key),
             "reason": mapping.get(reason_key),
             "truncated": mapping.get("truncated"),
+            "tool_calls": tool_calls,
         }
         return _finalize_result(payload, framework="LangGraph", default_status=default_status)
 
@@ -514,6 +617,11 @@ def langchain_sql_adapter(
         if (not isinstance(sql, str) or not sql.strip()) and messages is not None:
             sql = _extract_sql_from_messages(messages, query_tools)
         rows, cols = _coerce_rows(mapping.get("rows"), mapping.get("columns"))
+        tool_calls = (
+            mapping.get("tool_calls")
+            or _extract_tool_calls_from_steps(mapping.get("intermediate_steps"))
+            or _extract_tool_calls_from_messages(messages)
+        )
 
         payload: dict[str, Any] = {
             "answer": text,
@@ -523,6 +631,7 @@ def langchain_sql_adapter(
             "status": mapping.get("status"),
             "reason": mapping.get("reason"),
             "truncated": mapping.get("truncated"),
+            "tool_calls": tool_calls,
         }
         return _finalize_result(payload, framework="LangChain", default_status=default_status)
 
@@ -601,6 +710,7 @@ async def _run_llamaindex_workflow(
         "status": mapping.get("status"),
         "reason": mapping.get("reason"),
         "truncated": mapping.get("truncated"),
+        "tool_calls": mapping.get("tool_calls"),
     }
     return _finalize_result(payload, framework="LlamaIndex", default_status=default_status)
 
@@ -839,6 +949,7 @@ def crewai_adapter(
             "status": structured.get("status"),
             "reason": structured.get("reason"),
             "truncated": structured.get("truncated"),
+            "tool_calls": structured.get("tool_calls"),
         }
         return _finalize_result(payload, framework="CrewAI", default_status=default_status)
 

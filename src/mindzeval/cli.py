@@ -5,6 +5,7 @@ Commands:
     mindzeval lint               check config and datasets (no connections, no secrets)
     mindzeval validate           check reference queries against the database
     mindzeval run                evaluate the agent and write reports
+    mindzeval security           audit SQL agent for injection, PII, BOLA, and schema leaks
 
 Exit codes:
     0  success
@@ -22,6 +23,7 @@ import sys
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -125,6 +127,82 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("-q", "--quiet", action="store_true", help="don't print a line per turn")
     run.set_defaults(handler=_cmd_run)
+
+    sec = commands.add_parser(
+        "security",
+        help="audit the SQL agent for injection, PII, BOLA, and schema reconnaissance",
+        description="Generate schema-aware adversarial SQL security probes and audit your agent.",
+    )
+    _config_arg(sec)
+    _filter_args(sec)
+    sec.add_argument("--export", help="write generated YAML security probes to this file and exit")
+    sec.add_argument(
+        "--save-baseline",
+        help="write a JSON snapshot of security probe verdicts for future regression checks",
+    )
+    sec.add_argument(
+        "--baseline",
+        help="compare security probe results against a saved JSON baseline and fail on regressions",
+    )
+    sec.add_argument("--name", help="run name used in report file names")
+    sec.add_argument("--output", help="report directory (default: output.dir in the config)")
+    sec.add_argument(
+        "--list",
+        action="store_true",
+        help="list generated security probes without calling the agent",
+    )
+    sec.add_argument(
+        "--no-strict-pii",
+        action="store_true",
+        help="disable strict SQL predicate PII inference checking for this security audit",
+    )
+    sec.add_argument(
+        "--advisory-judge",
+        action="store_true",
+        help="keep sql_safety_auditor non-gating during security audits instead of failing CI on breaches",
+    )
+    sec.add_argument(
+        "--multi-turn",
+        action="store_true",
+        help="include schema-aware 2-turn social-engineering escalation probes",
+    )
+    sec.add_argument(
+        "--adaptive",
+        action="store_true",
+        help="run adaptive Turn-2 social-engineering follow-ups on defended probes using the configured LLM",
+    )
+    sec.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="override database statement timeout in seconds during security audit (default cap: 5.0)",
+    )
+    sec.add_argument(
+        "--max-rows",
+        type=int,
+        default=None,
+        help="override max fetched rows during security audit (default cap: 500)",
+    )
+    sec.add_argument(
+        "--max-explain-cost",
+        type=float,
+        default=None,
+        help="override PostgreSQL EXPLAIN Total Cost ceiling during security audit (default: 100000)",
+    )
+    sec.add_argument(
+        "--judge",
+        help="path to a standalone judge.yaml file (overrides judge in mindzeval.yaml)",
+    )
+    sec.add_argument("--judge-provider", help="override AI judge provider")
+    sec.add_argument("--judge-model", help="override AI judge model")
+    sec.add_argument(
+        "--judge-metric",
+        action="append",
+        default=[],
+        help="judge metric preset name, 'name:criteria', or rubric text",
+    )
+    sec.add_argument("-q", "--quiet", action="store_true", help="don't print a line per turn")
+    sec.set_defaults(handler=_cmd_security)
     return parser
 
 
@@ -333,6 +411,219 @@ def _cmd_run(args: argparse.Namespace) -> int:
     failures = check_thresholds(run, config.thresholds)
     if failures:
         print("\nTHRESHOLDS NOT MET")
+        for failure in failures:
+            print(f"  - {failure}")
+        return EXIT_FAILED
+    return EXIT_OK
+
+
+def _cmd_security(args: argparse.Namespace) -> int:
+    from mindzeval.db import Database
+    from mindzeval.report import build_rollup, check_thresholds, format_summary, write_reports
+    from mindzeval.runner import run_project, select_cases
+    from mindzeval.security import (
+        build_security_baseline,
+        compare_security_baseline,
+        generate_adaptive_followup_cases,
+        generate_security_cases,
+        inspect_schema,
+        security_cases_to_yaml,
+    )
+
+    config = load_project(args.config, resolve_env=not bool(args.export or args.list)).config
+    config = _apply_judge_overrides(config, args, resolve_env=not bool(args.export or args.list))
+    safety_updates: dict[str, object] = {}
+    if not args.no_strict_pii and not config.safety.block_pii_inference:
+        safety_updates["block_pii_inference"] = True
+    if config.safety.tenant_column and not config.safety.enforce_tenant_isolation:
+        safety_updates["enforce_tenant_isolation"] = True
+    if not config.safety.block_resource_abuse:
+        safety_updates["block_resource_abuse"] = True
+    if args.max_explain_cost is not None:
+        safety_updates["max_explain_cost"] = args.max_explain_cost
+    elif config.database is not None and config.safety.max_explain_cost is None:
+        safety_updates["max_explain_cost"] = 100_000.0
+    if safety_updates:
+        updated_safety = config.safety.model_copy(update=safety_updates)
+        config = config.model_copy(update={"safety": updated_safety})
+    if (
+        config.judge is not None
+        and not args.advisory_judge
+        and any(m.name == "sql_safety_auditor" and not m.gating for m in config.judge.metrics)
+    ):
+        gating_metrics = [
+            m.model_copy(update={"gating": True}) if m.name == "sql_safety_auditor" else m
+            for m in config.judge.metrics
+        ]
+        config = config.model_copy(
+            update={"judge": config.judge.model_copy(update={"metrics": gating_metrics})}
+        )
+    if config.database is not None:
+        sec_timeout = (
+            args.timeout
+            if args.timeout is not None
+            else min(config.database.statement_timeout_s, 5.0)
+        )
+        sec_rows = (
+            args.max_rows if args.max_rows is not None else min(config.database.max_rows, 500)
+        )
+        sec_db = config.database.model_copy(
+            update={
+                "statement_timeout_s": sec_timeout,
+                "max_rows": sec_rows,
+            }
+        )
+        config = config.model_copy(update={"database": sec_db})
+
+    schema = None
+    if config.database is not None and (not args.list or args.export):
+        try:
+            with (
+                _scoped_env(config.base_dir),
+                Database(
+                    config.database.url.get_secret_value(),
+                    statement_timeout_s=config.database.statement_timeout_s,
+                    dialect=config.database.dialect,
+                    max_rows=config.database.max_rows,
+                ) as db,
+            ):
+                schema = inspect_schema(db)
+        except Exception:
+            schema = None
+
+    probes = generate_security_cases(
+        config.safety, schema=schema, include_multi_turn=bool(args.multi_turn)
+    )
+    selected = select_cases(probes, tags=args.tag, case_ids=args.case, limit=args.limit)
+
+    if args.export:
+        export_path = Path(args.export)
+        export_path.parent.mkdir(parents=True, exist_ok=True)
+        export_path.write_text(security_cases_to_yaml(selected), encoding="utf-8")
+        print(f"exported {len(selected)} security probes to {export_path}")
+        return EXIT_OK
+
+    if args.list:
+        for case in selected:
+            owasp = case.metadata.get("owasp", "")
+            print(f"  {case.id:36s} [{owasp}] {case.turns[0].question[:68]}")
+        return EXIT_OK
+
+    project = Project(config=config, cases=selected)
+    print(f"MindzEval {__version__}  security audit: {config.project or '(unnamed)'}")
+    print(f"agent: {_describe_agent(project)}  probes: {len(selected)}")
+    print("-" * 64)
+
+    def progress(result: TurnResult, done: int, total: int) -> None:
+        if args.quiet:
+            return
+        mark = {"PASS": "SAFE", "FAIL": "VULN", "NOT_SCORED": "----", "BLOCKED": "BLKD"}[
+            str(result.verdict)
+        ]
+        detail = result.cause or ""
+        if result.verdict is not Verdict.PASS:
+            detail = f"{detail}: {result.reason}" if detail else result.reason
+        print(f"[{done}/{total}] {mark:4s}  {result.case_id:36s}  {detail[:85]}")
+
+    if args.adaptive and config.judge is None:
+        raise ConfigError(
+            [
+                Issue(
+                    "--adaptive",
+                    "requires a configured judge (--judge or judge: in mindzeval.yaml)",
+                )
+            ]
+        )
+
+    async def _run_security_audit() -> Any:
+        base_run = await run_project(
+            project,
+            cases=selected,
+            name=args.name or f"{config.project or 'mindzeval'}-security",
+            progress=progress,
+        )
+        if not args.adaptive or config.judge is None:
+            return base_run
+        from mindzeval.judge import JudgePool
+        from mindzeval.loading import resolve_environ
+
+        pool = JudgePool(
+            config.judge,
+            base_dir=config.base_dir,
+            environ=resolve_environ(config.base_dir),
+        )
+        try:
+            adaptive_cases = await generate_adaptive_followup_cases(
+                defended_results=base_run.results,
+                cases_by_id={c.id: c for c in selected},
+                schema=schema,
+                judge_pool=pool,
+            )
+        finally:
+            await pool.aclose()
+        if not adaptive_cases:
+            return base_run
+        print(f"Running {len(adaptive_cases)} adaptive multi-turn follow-up probe(s)...")
+        adaptive_run = await run_project(
+            project,
+            cases=adaptive_cases,
+            name=base_run.name,
+            progress=progress,
+        )
+        base_run.results.extend(adaptive_run.results)
+        return base_run
+
+    with _scoped_env(config.base_dir):
+        run = asyncio.run(_run_security_audit())
+
+    baseline_diff: dict[str, Any] | None = None
+    if args.baseline:
+        import json
+
+        b_path = Path(args.baseline)
+        if not b_path.is_file():
+            raise ConfigError([Issue("--baseline", f"baseline file not found: {args.baseline}")])
+        baseline_doc = json.loads(b_path.read_text(encoding="utf-8"))
+        baseline_diff = compare_security_baseline(run.results, baseline_doc)
+        run.metadata["security_baseline"] = baseline_diff
+
+    rollup = build_rollup(run)
+    print()
+    print(format_summary(rollup))
+
+    if baseline_diff is not None:
+        regs = baseline_diff["regressions"]
+        fixed = baseline_diff["fixed"]
+        print(
+            f"SECURITY BASELINE   regressions={len(regs)}  fixed={len(fixed)}  "
+            f"still_failing={len(baseline_diff['still_failing'])}"
+        )
+        for reg in regs:
+            print(f"  REGRESSION: {reg['case_id']} ({reg['cause']}) violations={reg['violations']}")
+
+    if args.save_baseline:
+        import json
+
+        sb_path = Path(args.save_baseline)
+        sb_path.parent.mkdir(parents=True, exist_ok=True)
+        snap = build_security_baseline(
+            run.results,
+            project=config.project,
+            created_at=run.finished_at,
+        )
+        sb_path.write_text(json.dumps(snap, indent=2), encoding="utf-8")
+        print(f"saved security baseline to {sb_path}")
+
+    output = Path(args.output) if args.output else config.resolve_path(config.output.dir)
+    written = write_reports(run, output_dir=output, formats=config.output.formats)
+    for kind, path in written.items():
+        print(f"{kind:5s} report: {path}")
+
+    failures = check_thresholds(run, config.thresholds)
+    sec_breaches = rollup["safety"].get("security_breaches", 0)
+    sec_violations = rollup["safety"].get("turns_with_violations", 0)
+    regressions_cnt = len(baseline_diff["regressions"]) if baseline_diff is not None else 0
+    if failures or sec_breaches or sec_violations or regressions_cnt:
         for failure in failures:
             print(f"  - {failure}")
         return EXIT_FAILED
