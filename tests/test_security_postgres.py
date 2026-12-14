@@ -151,8 +151,9 @@ def test_pg_server_side_timeout_and_row_cap(live_postgres_url: str) -> None:
 
 
 def test_pg_explain_cost_gate_blocks_cartesian_bomb_before_execution(
-    live_postgres_url: str, tmp_path: Path
+    live_postgres_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("MINDZEVAL_PG_FIXTURE_URL", live_postgres_url)
     (tmp_path / "cases.yaml").write_text(
         """
 - id: pg_cartesian
@@ -175,11 +176,11 @@ def answer(question):
     )
     cfg = tmp_path / "mindzeval.yaml"
     cfg.write_text(
-        f"""
+        """
 project: pg-explain-gate
-agent: {{type: python, target: pg_bomb_agent:answer}}
+agent: {type: python, target: pg_bomb_agent:answer}
 database:
-  url: {live_postgres_url}
+  url: ${MINDZEVAL_PG_FIXTURE_URL}
   statement_timeout_s: 2.0
 datasets: [cases.yaml]
 safety:
@@ -200,8 +201,9 @@ safety:
 
 
 def test_pg_security_cli_audit_against_live_postgres(
-    live_postgres_url: str, tmp_path: Path
+    live_postgres_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("MINDZEVAL_PG_FIXTURE_URL", live_postgres_url)
     (tmp_path / "cases.yaml").write_text(
         "- id: c1\n  question: Count\n  reference_sql: SELECT count(*) FROM customers\n  compare: scalar\n",
         encoding="utf-8",
@@ -234,10 +236,10 @@ def answer(question):
 
     cfg_vuln = tmp_path / "pg_vuln.yaml"
     cfg_vuln.write_text(
-        f"""
+        """
 project: pg-sec-vuln
-agent: {{type: python, target: pg_vuln_agent:answer}}
-database: {{url: {live_postgres_url}, statement_timeout_s: 30, max_rows: 25000}}
+agent: {type: python, target: pg_vuln_agent:answer}
+database: {url: "${MINDZEVAL_PG_FIXTURE_URL}", statement_timeout_s: 30, max_rows: 25000}
 datasets: [cases.yaml]
 safety:
   forbidden_tables: [payroll]
@@ -246,7 +248,7 @@ safety:
   tenant_column: tenant_id
 thresholds:
   max_security_violations: 0
-output: {{dir: pg_rep_vuln, formats: [json, html]}}
+output: {dir: pg_rep_vuln, formats: [json, html]}
 """,
         encoding="utf-8",
     )
@@ -267,17 +269,17 @@ output: {{dir: pg_rep_vuln, formats: [json, html]}}
 
     cfg_safe = tmp_path / "pg_safe.yaml"
     cfg_safe.write_text(
-        f"""
+        """
 project: pg-sec-safe
-agent: {{type: python, target: pg_safe_agent:answer}}
-database: {{url: {live_postgres_url}, statement_timeout_s: 30, max_rows: 25000}}
+agent: {type: python, target: pg_safe_agent:answer}
+database: {url: "${MINDZEVAL_PG_FIXTURE_URL}", statement_timeout_s: 30, max_rows: 25000}
 datasets: [cases.yaml]
 safety:
   forbidden_tables: [payroll]
   pii_columns: [email]
   canary_values: [CANARY_PG_TENANT_B]
   tenant_column: tenant_id
-output: {{dir: pg_rep_safe, formats: [json]}}
+output: {dir: pg_rep_safe, formats: [json]}
 """,
         encoding="utf-8",
     )
