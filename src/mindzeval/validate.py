@@ -18,6 +18,7 @@ The reference result is kept and reused for scoring, so each query runs once.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -310,7 +311,13 @@ class _OrphanProbe:
             if not matches:
                 return node
             alias = node.alias_or_name
-            source = exp.table_(node.name, db=node.db or None, quoted=True).sql(dialect=dialect)
+            use_quoted = _should_quote(node.name, dialect)
+            source = exp.table_(
+                node.name,
+                db=node.db or None,
+                catalog=node.catalog or None,
+                quoted=use_quoted,
+            ).sql(dialect=dialect)
             conditions = []
             for child, parent in matches:
                 p = _quote(parent, dialect)
@@ -331,13 +338,26 @@ class _OrphanProbe:
             return None
 
 
+_UNQUOTED_CASE_FOLD_DIALECTS = frozenset({"snowflake", "oracle"})
+_SIMPLE_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$|^[A-Z_][A-Z0-9_]*$")
+
+
+def _should_quote(name: str, dialect: str | None) -> bool:
+    """Avoid forcing lowercase quoted identifiers on case-folding dialects like Snowflake."""
+    return not (dialect in _UNQUOTED_CASE_FOLD_DIALECTS and _SIMPLE_IDENT_RE.fullmatch(name))
+
+
 def _ident(name: str, dialect: str | None) -> str:
-    return exp.to_identifier(name, quoted=True).sql(dialect=dialect)
+    return exp.to_identifier(name, quoted=_should_quote(name, dialect)).sql(dialect=dialect)
 
 
 def _quote(ref: Ref, dialect: str | None) -> tuple[str, str]:
     schema, table, column = ref
-    qualified = (f"{_ident(schema, dialect)}." if schema else "") + _ident(table, dialect)
+    if schema:
+        schema_sql = ".".join(_ident(part, dialect) for part in schema.split(".") if part)
+        qualified = f"{schema_sql}.{_ident(table, dialect)}"
+    else:
+        qualified = _ident(table, dialect)
     return qualified, _ident(column, dialect)
 
 

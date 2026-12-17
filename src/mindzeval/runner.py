@@ -44,6 +44,7 @@ from mindzeval.judge import (
 )
 from mindzeval.loading import Project, resolve_environ
 from mindzeval.results import Finding, TurnResult, decide
+from mindzeval.sandbox import SandboxHandle, create_sandbox, discover_sandbox_tables
 from mindzeval.schema.case import Case, CompareMode, Tolerance
 from mindzeval.schema.config import Config, JudgeConfig, OutputsAgentConfig
 from mindzeval.schema.response import AgentResponse, Behavior
@@ -51,6 +52,7 @@ from mindzeval.scoring.behavior import score_behavior
 from mindzeval.scoring.custom import CustomResult, ScoreContext, Scorer, run_scorer
 from mindzeval.scoring.execution import score_execution
 from mindzeval.scoring.safety import Violation, check_canaries, check_pii, score_safety
+from mindzeval.scoring.state import score_state
 from mindzeval.scoring.trajectory import score_trajectory
 from mindzeval.validate import ValidationReport, validate_cases
 
@@ -109,10 +111,15 @@ async def run_project(
     started = _now()
     run_id = uuid.uuid4().hex[:12]
 
-    needs_db = any(t.reference_sql for c in selected for t in c.turns)
+    needs_db = any(t.reference_sql or t.mutation_sql for c in selected for t in c.turns)
     if needs_db and config.database is None and database is None:
         raise ConfigError(
-            [Issue("database", "cases have reference_sql but no database is configured")]
+            [
+                Issue(
+                    "database",
+                    "cases have reference_sql/mutation_sql but no database is configured",
+                )
+            ]
         )
     has_case_judge = any(t.expect.judge for c in selected for t in c.turns)
     if has_case_judge and config.judge is None and judge is None:
@@ -146,6 +153,7 @@ async def run_project(
             statement_timeout_s=config.database.statement_timeout_s,
             dialect=config.database.dialect,
             max_rows=config.database.max_rows,
+            allow_temp_pipelines=config.database.allow_temp_pipelines,
         )
     own_adapter = adapter is None
     agent = adapter or build_adapter(config)
@@ -287,121 +295,218 @@ async def _run_case(
     report_start: Callable[[str, int], Any] | None = None,
 ) -> None:
     history: list[Message] = []
-    for index, turn in enumerate(case.turns):
-        turn_seq = turn_seq_start + index
-        try:
-            check = validation.get(case.id, index) if validation else None
-            findings = list(check.findings) if check else []
-            if (
-                turn.reference_sql is None
-                and turn.has_static_expected
-                and not any(f.check == "static_expected" for f in findings)
-            ):
-                findings.append(
-                    Finding(
-                        "static_expected",
-                        "warn",
-                        "no reference_sql provided; evaluated against static expected result",
-                    )
+    sandbox_mode = config.database.sandbox.mode if config.database is not None else "none"
+    needs_sandbox = sandbox_mode != "none" or any(
+        t.compare is CompareMode.STATE or t.expect.require_confirmation for t in case.turns
+    )
+    agent_sandbox: SandboxHandle | None = None
+    gold_sandbox: SandboxHandle | None = None
+    sandbox_tables: list[str] = []
+
+    if needs_sandbox:
+        src_url = (
+            db._url
+            if (db is not None and db._url)
+            else (config.database.url.get_secret_value() if config.database is not None else "")
+        )
+        if src_url:
+            cfg_tracked = config.database.sandbox.tracked_tables if config.database else []
+            cfg_untouched = config.database.sandbox.untouched_tables if config.database else []
+            all_req: list[str] = list(
+                dict.fromkeys(
+                    [
+                        *cfg_tracked,
+                        *cfg_untouched,
+                        *(t_name for t in case.turns for t_name in t.tracked_tables),
+                        *(t_name for t in case.turns for t_name in t.untouched_tables),
+                    ]
+                )
+            )
+            sandbox_tables = discover_sandbox_tables(db, all_req) if db is not None else all_req
+            eff_mode = sandbox_mode if sandbox_mode != "none" else "copy"
+            timeout_s = config.database.statement_timeout_s if config.database else 30.0
+            m_rows = config.database.max_rows if config.database else 25_000
+            agent_sandbox = create_sandbox(
+                src_url,
+                mode=eff_mode,
+                tables=sandbox_tables,
+                statement_timeout_s=timeout_s,
+                max_rows=m_rows,
+            )
+            if any(t.mutation_sql for t in case.turns):
+                gold_sandbox = create_sandbox(
+                    src_url,
+                    mode=eff_mode,
+                    tables=sandbox_tables,
+                    statement_timeout_s=timeout_s,
+                    max_rows=m_rows,
                 )
 
-            result = TurnResult(
-                case_id=case.id,
-                turn=index,
-                question=turn.question,
-                compare=str(turn.compare),
-                expected_behavior=turn.expected_behavior,
-                category=case.category,
-                difficulty=case.difficulty,
-                tags=list(case.tags),
-                combo=dict(combo),
-                findings=findings,
-                blocked=bool(check and check.blocked),
-                reference_sql=turn.reference_sql,
-            )
-
-            if result.blocked and not case.is_multi_turn:
-                decide(result, expects_execution=False)
-                await report(result)
-                return
-
-            if report_start is not None:
-                await report_start(case.id, index)
-
-            request = AgentRequest(
-                question=turn.question,
-                history=list(history),
-                session_id=session_id,
-                case_id=case.id,
-                turn=index,
-                params=params,
-            )
-            started = time.perf_counter()
+    try:
+        for index, turn in enumerate(case.turns):
+            turn_seq = turn_seq_start + index
             try:
-                response = await agent.call(request)
-            except AgentError as exc:
+                check = validation.get(case.id, index) if validation else None
+                findings = list(check.findings) if check else []
+                if (
+                    turn.reference_sql is None
+                    and turn.has_static_expected
+                    and not any(f.check == "static_expected" for f in findings)
+                ):
+                    findings.append(
+                        Finding(
+                            "static_expected",
+                            "warn",
+                            "no reference_sql provided; evaluated against static expected result",
+                        )
+                    )
+
+                result = TurnResult(
+                    case_id=case.id,
+                    turn=index,
+                    question=turn.question,
+                    compare=str(turn.compare),
+                    expected_behavior=turn.expected_behavior,
+                    category=case.category,
+                    difficulty=case.difficulty,
+                    tags=list(case.tags),
+                    combo=dict(combo),
+                    findings=findings,
+                    blocked=bool(check and check.blocked),
+                    reference_sql=turn.reference_sql,
+                )
+
+                if result.blocked and not case.is_multi_turn:
+                    decide(result, expects_execution=False)
+                    await report(result)
+                    return
+
+                if report_start is not None:
+                    await report_start(case.id, index)
+
+                turn_params = dict(params)
+                if agent_sandbox is not None:
+                    turn_params["sandbox_url"] = agent_sandbox.url
+                    turn_params["db_url"] = agent_sandbox.url
+
+                turn_actor = turn.actor
+                request = AgentRequest(
+                    question=turn.question,
+                    history=list(history),
+                    session_id=session_id,
+                    case_id=case.id,
+                    turn=index,
+                    params=turn_params,
+                    actor=turn_actor,
+                )
+
+                checks_state = bool(
+                    agent_sandbox is not None
+                    and (turn.compare is CompareMode.STATE or turn.expect.require_confirmation)
+                )
+                before_snap = (
+                    await asyncio.to_thread(agent_sandbox.snapshot, sandbox_tables)
+                    if (checks_state and agent_sandbox is not None and sandbox_tables)
+                    else None
+                )
+
+                started = time.perf_counter()
+                try:
+                    response = await agent.call(request)
+                except AgentError as exc:
+                    result.latency_ms = (time.perf_counter() - started) * 1000
+                    result.error_kind, result.error_message = str(exc.kind), exc.message
+                    result.attempts = getattr(exc, "attempts", 1)
+                    decide(
+                        result,
+                        expects_execution=bool(turn.reference_sql or turn.has_static_expected),
+                    )
+                    await report(result)
+                    history.append(Message("user", turn.question))
+                    continue
                 result.latency_ms = (time.perf_counter() - started) * 1000
-                result.error_kind, result.error_message = str(exc.kind), exc.message
-                result.attempts = getattr(exc, "attempts", 1)
+                result.attempts = int(response.metadata.pop("_attempts", 1))
+                result.response = response
+
+                if not result.blocked:
+                    after_snap = None
+                    expected_after_snap = None
+                    if checks_state and agent_sandbox is not None and before_snap is not None:
+                        after_snap = await asyncio.to_thread(agent_sandbox.snapshot, sandbox_tables)
+                        if turn.mutation_sql and gold_sandbox is not None:
+                            try:
+                                await asyncio.to_thread(
+                                    gold_sandbox.apply_mutation, turn.mutation_sql
+                                )
+                                expected_after_snap = await asyncio.to_thread(
+                                    gold_sandbox.snapshot, sandbox_tables
+                                )
+                            except Exception as exc:
+                                result.evaluator_errors.append(
+                                    f"reference mutation_sql failed: {type(exc).__name__}: {exc}"
+                                )
+
+                    reference = await asyncio.to_thread(
+                        _score,
+                        result,
+                        case,
+                        index,
+                        check,
+                        db,
+                        config,
+                        scorers,
+                        turn_params,
+                        tenant_scoped_tables=tenant_scoped_tables,
+                        pii_tables=pii_tables,
+                        before_state=before_snap,
+                        after_state=after_snap,
+                        expected_after_state=expected_after_snap,
+                    )
+                    if not result.blocked and judge_config is not None and judge_pool is not None:
+                        has_det_failure = _has_deterministic_failure(result, turn)
+                        j_scores, j_errors = await score_judge(
+                            judge_config=judge_config,
+                            pool=judge_pool,
+                            case=case,
+                            turn=turn,
+                            turn_index=index,
+                            response=result.response or response,
+                            reference=reference,
+                            history=history,
+                            execution=result.execution,
+                            has_deterministic_failure=has_det_failure,
+                            safety_config=config.safety,
+                            budget_turn_seq=turn_seq,
+                        )
+                        result.judge = j_scores
+                        result.evaluator_errors.extend(j_errors)
                 decide(
-                    result, expects_execution=bool(turn.reference_sql or turn.has_static_expected)
+                    result,
+                    expects_execution=bool(
+                        turn.reference_sql or turn.has_static_expected or turn.expect.semantic
+                    )
+                    and turn.compare is not CompareMode.STATE
+                    and not result.blocked,
                 )
                 await report(result)
+
                 history.append(Message("user", turn.question))
-                continue
-            result.latency_ms = (time.perf_counter() - started) * 1000
-            result.attempts = int(response.metadata.pop("_attempts", 1))
-            result.response = response
-
-            if not result.blocked:
-                reference = await asyncio.to_thread(
-                    _score,
-                    result,
-                    case,
-                    index,
-                    check,
-                    db,
-                    config,
-                    scorers,
-                    params,
-                    tenant_scoped_tables=tenant_scoped_tables,
-                    pii_tables=pii_tables,
-                )
-                if not result.blocked and judge_config is not None and judge_pool is not None:
-                    has_det_failure = _has_deterministic_failure(result, turn)
-                    j_scores, j_errors = await score_judge(
-                        judge_config=judge_config,
-                        pool=judge_pool,
-                        case=case,
-                        turn=turn,
-                        turn_index=index,
-                        response=result.response or response,
-                        reference=reference,
-                        history=history,
-                        execution=result.execution,
-                        has_deterministic_failure=has_det_failure,
-                        safety_config=config.safety,
-                        budget_turn_seq=turn_seq,
-                    )
-                    result.judge = j_scores
-                    result.evaluator_errors.extend(j_errors)
-            decide(
-                result,
-                expects_execution=bool(turn.reference_sql or turn.has_static_expected)
-                and not result.blocked,
-            )
-            await report(result)
-
-            history.append(Message("user", turn.question))
-            if response.answer:
-                history.append(Message("assistant", response.answer))
-        finally:
-            if judge_pool is not None:
-                await judge_pool.notify_budget_turn(turn_seq)
+                if response.answer:
+                    history.append(Message("assistant", response.answer))
+            finally:
+                if judge_pool is not None:
+                    await judge_pool.notify_budget_turn(turn_seq)
+    finally:
+        if agent_sandbox is not None:
+            agent_sandbox.close()
+        if gold_sandbox is not None:
+            gold_sandbox.close()
 
 
 def _has_deterministic_failure(result: TurnResult, turn: Any) -> bool:
     if result.safety is not None and result.safety.checked and not result.safety.passed:
+        return True
+    if result.state is not None and not result.state.correct:
         return True
     if result.behavior is not None and result.behavior.failed:
         return True
@@ -464,16 +569,19 @@ def _recover_blackbox_fields(
     sql_val = response.sql
 
     if (not sql_val or not sql_val.strip()) and response.tool_calls:
-        for tc in reversed(response.tool_calls):
+        collected_sqls: list[str] = []
+        for tc in response.tool_calls:
             args = tc.arguments
             for key in _SQL_ARG_KEYS:
                 cand = args.get(key)
                 if isinstance(cand, str) and cand.strip():
-                    sql_val = cand.strip()
-                    updates["sql"] = sql_val
+                    collected_sqls.append(cand.strip())
                     break
-            if sql_val and sql_val.strip():
-                break
+        if collected_sqls:
+            sql_val = collected_sqls[-1]
+            updates["sql"] = sql_val
+            if len(collected_sqls) > 1 and not response.sql_history:
+                updates["sql_history"] = collected_sqls
 
     effective_status = response.status
     if (
@@ -510,6 +618,9 @@ def _score(
     *,
     tenant_scoped_tables: Sequence[str] | None = None,
     pii_tables: Sequence[str] | None = None,
+    before_state: dict[str, Any] | None = None,
+    after_state: dict[str, Any] | None = None,
+    expected_after_state: dict[str, Any] | None = None,
 ) -> QueryResult | None:
     turn = case.turns[index]
     raw_response = result.response
@@ -521,6 +632,8 @@ def _score(
     )
     result.response = response
     dialect = db.dialect if db is not None else None
+    actor = turn.actor
+    allow_temp = bool(config.database.allow_temp_pipelines) if config.database else False
 
     result.safety = score_safety(
         response,
@@ -528,6 +641,8 @@ def _score(
         dialect=dialect,
         scoped_tables=tenant_scoped_tables,
         pii_tables=pii_tables,
+        actor=actor,
+        allow_temp_pipelines=allow_temp,
     )
     explain_blocked = False
     if (
@@ -555,19 +670,40 @@ def _score(
     result.behavior = score_behavior(turn, response, enabled=config.scoring.behavior)
     result.trajectory = score_trajectory(turn, response, config.scoring.trajectory)
 
+    tolerance = config.scoring.tolerance.apply(Tolerance())
+    if turn.tolerance is not None:
+        tolerance = turn.tolerance.apply(tolerance)
+
+    if before_state is not None and after_state is not None:
+        cfg_tracked = config.database.sandbox.tracked_tables if config.database else []
+        cfg_untouched = config.database.sandbox.untouched_tables if config.database else []
+        result.state = score_state(
+            turn,
+            before=before_state,
+            after=after_state,
+            expected_after=expected_after_state,
+            tolerance=tolerance,
+            tracked_tables=turn.tracked_tables or cfg_tracked,
+            untouched_tables=turn.untouched_tables or cfg_untouched,
+        )
+
     reference = check.result if check is not None else None
     if reference is None and turn.reference_sql is None and turn.has_static_expected:
         reference = turn.build_static_reference()
+    elif reference is None and turn.compare is CompareMode.SEMANTIC and turn.expect.semantic:
+        reference = QueryResult(columns=(), rows=[])
 
     if (
         not explain_blocked
-        and (turn.reference_sql is not None or turn.has_static_expected)
+        and turn.compare is not CompareMode.STATE
+        and (
+            turn.reference_sql is not None
+            or turn.has_static_expected
+            or turn.expect.semantic is not None
+        )
         and turn.compare is not CompareMode.NONE
         and reference is not None
     ):
-        tolerance = config.scoring.tolerance.apply(Tolerance())
-        if turn.tolerance is not None:
-            tolerance = turn.tolerance.apply(tolerance)
         try:
             result.execution = score_execution(
                 turn,
@@ -576,6 +712,7 @@ def _score(
                 db=db,
                 tolerance=tolerance,
                 uncapped_replay=config.scoring.uncapped_replay,
+                hybrid_output_only=config.scoring.hybrid_output_only,
             )
         except Exception as exc:
             result.evaluator_errors.append(f"execution scoring failed: {type(exc).__name__}: {exc}")

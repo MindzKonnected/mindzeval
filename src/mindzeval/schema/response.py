@@ -69,6 +69,9 @@ class AgentResponse(BaseModel):
     sql: str | None = None
     """The final SQL the agent executed to produce the answer."""
 
+    sql_history: list[str] | None = None
+    """All SQL queries run across multi-query or SQL+Python turns, audited by safety checks."""
+
     params: dict[str, Any] | list[Any] | None = None
     """Bind parameters for ``sql``, in the database driver's own style."""
 
@@ -90,6 +93,12 @@ class AgentResponse(BaseModel):
     tool_calls: list[ToolCall] | None = None
     trace: dict[str, Any] | None = None
     """Free-form internal steps, used by trace assertions (``path.to.field``)."""
+
+    retrieved_context: list[str] | str | None = None
+    """Retrieved document/policy snippets for hybrid RAG+SQL provenance auditing."""
+
+    semantic_query: dict[str, Any] | None = None
+    """Structured semantic-layer specification (metrics, dimensions, filters)."""
 
     usage: Usage | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)

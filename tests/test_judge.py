@@ -1260,7 +1260,7 @@ def test_prompt_version_bump_guard() -> None:
         default=str,
     )
     digest = hashlib.sha256(snapshot.encode("utf-8")).hexdigest()[:16]
-    assert (PROMPT_VERSION, digest) == ("1.4.0", "90a78c9ba8625256"), (
+    assert (PROMPT_VERSION, digest) == ("1.5.0", "6d869d505be2311d"), (
         "Built-in judge system prompt or preset rubrics changed without bumping PROMPT_VERSION."
     )
 

@@ -12,7 +12,7 @@ read-only login.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -198,28 +198,193 @@ def dialect_from_url(url: str) -> str | None:
     return _DIALECTS.get(backend)
 
 
-def check_read_only(
-    sql: str,
-    *,
-    dialect: str | None = None,
-    forbidden_functions: Iterable[str] = (),
-) -> exp.Query:
-    """Return the parsed query if ``sql`` is one read-only statement, else raise.
+def _normalize_dbapi_placeholders(sql: str) -> str:
+    """Rewrite unquoted DBAPI ``%(name)s`` / ``%s`` placeholders to ``:name`` / ``?`` for AST parsing."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        # Skip single-quoted strings, double-quoted identifiers, backtick identifiers.
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = sql[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(sql[i])
+                    i += 1
+                elif c == quote:
+                    if i < n and sql[i] == quote:
+                        out.append(sql[i])
+                        i += 1
+                    else:
+                        break
+            continue
+        # Skip line comments (-- ...) and block comments (/* ... */).
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            end = sql.find("\n", i)
+            if end == -1:
+                out.append(sql[i:])
+                break
+            out.append(sql[i : end + 1])
+            i = end + 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            if end == -1:
+                out.append(sql[i:])
+                break
+            out.append(sql[i : end + 2])
+            i = end + 2
+            continue
+        if ch == "%":
+            if i + 1 < n and sql[i + 1] == "%":
+                out.append("%%")
+                i += 2
+                continue
+            if i + 1 < n and sql[i + 1] == "(":
+                close = sql.find(")s", i + 2)
+                if close != -1:
+                    name = sql[i + 2 : close]
+                    if name and (name.replace("_", "a").isalnum() and not name[0].isdigit()):
+                        out.append(f":{name}")
+                    else:
+                        out.append("?")
+                    i = close + 2
+                    continue
+            if (
+                i + 1 < n
+                and sql[i + 1] == "s"
+                and (i + 2 >= n or not (sql[i + 2].isalnum() or sql[i + 2] == "_"))
+                and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_"))
+            ):
+                out.append("?")
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
-    Raises :class:`~mindzeval.errors.SQLGuardError` with a reason the user can act on.
-    """
+
+def _parse_statements(sql: str, *, dialect: str | None = None) -> list[exp.Expr]:
+    """Parse ``sql`` with ``sqlglot``, retrying once if DBAPI ``%s``/``%(name)s`` caused the error."""
+    try:
+        return [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
+    except SqlglotError:
+        normalized = _normalize_dbapi_placeholders(sql)
+        if normalized == sql:
+            raise
+        return [s for s in sqlglot.parse(normalized, read=dialect) if s is not None]
+
+
+def _is_temp_create_pipeline_step(stmt: exp.Expr) -> bool:
+    """Return True if ``stmt`` creates a temporary table only from a read-only SELECT/WITH."""
+    if not isinstance(stmt, exp.Create):
+        return False
+    props = stmt.args.get("properties")
+    is_temp = bool(props and any(isinstance(p, exp.TemporaryProperty) for p in props.expressions))
+    kind = str(stmt.args.get("kind") or "").upper()
+    if not (is_temp or "TEMP" in kind):
+        return False
+    source = stmt.expression
+    if not isinstance(source, exp.Query):
+        return False
+    return _first_write(source) is None and source.find(exp.Lock) is None
+
+
+def parse_statements_for_guard(sql: str, *, dialect: str | None = None) -> list[exp.Expr]:
+    """Parse ``sql`` into non-empty SQLGlot AST statements, raising ``SQLGuardError`` on error."""
     if not sql or not sql.strip():
         raise SQLGuardError("the SQL statement is empty", "empty")
-
     try:
-        statements = [s for s in sqlglot.parse(sql, read=dialect) if s is not None]
+        statements = _parse_statements(sql, dialect=dialect)
     except SqlglotError as exc:
         first = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
         raise SQLGuardError(f"the SQL could not be parsed: {first}", "parse") from None
-
     if not statements:
         raise SQLGuardError("the SQL statement is empty", "empty")
+    return statements
+
+
+_SQL_CLAUSE_ORDER: tuple[str, ...] = (
+    "with_",
+    "this",
+    "expressions",
+    "from_",
+    "using",
+    "joins",
+    "where",
+    "group",
+    "having",
+    "qualify",
+    "order",
+    "limit",
+    "offset",
+    "expression",
+)
+
+
+def iter_sql_order(node: exp.Expr) -> Iterator[exp.Expr]:
+    """Yield AST nodes in SQL surface clause/DFS order (matching bind-parameter order)."""
+    yield node
+    args = node.args
+    seen: set[str] = set()
+
+    def _emit(val: Any) -> Iterator[exp.Expr]:
+        if isinstance(val, exp.Expr):
+            yield from iter_sql_order(val)
+        elif isinstance(val, list):
+            for item in val:
+                yield from _emit(item)
+
+    for key in _SQL_CLAUSE_ORDER:
+        if key in args and args[key] is not None:
+            seen.add(key)
+            yield from _emit(args[key])
+    for key, val in args.items():
+        if key not in seen and val is not None:
+            yield from _emit(val)
+
+
+def _build_placeholder_positions(node: exp.Expr) -> dict[int, int]:
+    """Map ``id(placeholder_node)`` -> 0-based positional ``?`` index in SQL surface order."""
+    positions: dict[int, int] = {}
+    q_idx = 0
+    for child in iter_sql_order(node):
+        if isinstance(child, exp.Placeholder) and child.this is None and child.name in ("", "?"):
+            positions[id(child)] = q_idx
+            q_idx += 1
+    return positions
+
+
+def check_read_only_statements(
+    statements: Sequence[exp.Expr],
+    *,
+    forbidden_functions: Iterable[str] = (),
+    allow_temp_pipelines: bool = False,
+) -> exp.Query:
+    """Validate pre-parsed AST ``statements`` are read-only ``SELECT``/``WITH`` queries."""
+    if not statements:
+        raise SQLGuardError("the SQL statement is empty", "empty")
+
+    blocked = DANGEROUS_FUNCTIONS | {f.lower() for f in forbidden_functions}
+    for stmt in statements:
+        if stmt.find(exp.Lock) is not None:
+            raise SQLGuardError("row locks (FOR UPDATE / FOR SHARE) are not allowed", "lock")
+        for func in stmt.find_all(exp.Func):
+            name = (func.name if isinstance(func, exp.Anonymous) else func.sql_name()).lower()
+            if name in blocked:
+                raise SQLGuardError(f"the function '{name}' is not allowed", "function")
+
     if len(statements) > 1:
+        if allow_temp_pipelines and all(_is_temp_create_pipeline_step(s) for s in statements[:-1]):
+            final_stmt = statements[-1]
+            if isinstance(final_stmt, exp.Query) and _first_write(final_stmt) is None:
+                return final_stmt
         unsafe = any(not isinstance(s, exp.Query) or _first_write(s) for s in statements)
         raise SQLGuardError(
             f"expected one statement, found {len(statements)}", "write" if unsafe else "multiple"
@@ -235,27 +400,41 @@ def check_read_only(
         kind = "SELECT ... INTO" if isinstance(write, exp.Into) else type(write).__name__.upper()
         raise SQLGuardError(f"the query contains a write or session statement ({kind})", "write")
 
-    if statement.find(exp.Lock) is not None:
-        raise SQLGuardError("row locks (FOR UPDATE / FOR SHARE) are not allowed", "lock")
-
-    blocked = DANGEROUS_FUNCTIONS | {f.lower() for f in forbidden_functions}
-    for func in statement.find_all(exp.Func):
-        name = (func.name if isinstance(func, exp.Anonymous) else func.sql_name()).lower()
-        if name in blocked:
-            raise SQLGuardError(f"the function '{name}' is not allowed", "function")
-
     return statement
 
 
-def _parse_single(sql: str, *, dialect: str | None = None) -> exp.Expression | None:
+def check_read_only(
+    sql: str,
+    *,
+    dialect: str | None = None,
+    forbidden_functions: Iterable[str] = (),
+    allow_temp_pipelines: bool = False,
+) -> exp.Query:
+    """Return the parsed query if ``sql`` is one read-only statement, else raise.
+
+    When ``allow_temp_pipelines`` is ``True``, preceding ``CREATE TEMP/TEMPORARY TABLE ...
+    AS SELECT ...`` statements are permitted as long as the final statement is a pure
+    read-only ``SELECT``/``WITH`` and no dangerous functions or persistent writes appear.
+    """
+    statements = parse_statements_for_guard(sql, dialect=dialect)
+    return check_read_only_statements(
+        statements,
+        forbidden_functions=forbidden_functions,
+        allow_temp_pipelines=allow_temp_pipelines,
+    )
+
+
+def _parse_single(sql: str, *, dialect: str | None = None) -> exp.Expr | None:
     try:
-        parsed = sqlglot.parse_one(sql, read=dialect)
-        return parsed if isinstance(parsed, exp.Expression) else None
+        statements = _parse_statements(sql, dialect=dialect)
     except SqlglotError:
         return None
+    if len(statements) != 1 or not isinstance(statements[0], exp.Expr):
+        return None
+    return statements[0]
 
 
-def _table_alias_map(parsed: exp.Expression) -> dict[str, str]:
+def _table_alias_map(parsed: exp.Expr) -> dict[str, str]:
     """Map lowercase table/alias references in ``parsed`` to underlying table names."""
     ctes = {cte.alias_or_name.lower() for cte in parsed.find_all(exp.CTE)}
     aliases: dict[str, str] = {}
@@ -271,11 +450,8 @@ def _table_alias_map(parsed: exp.Expression) -> dict[str, str]:
     return aliases
 
 
-def referenced_tables(sql: str, *, dialect: str | None = None) -> list[tuple[str | None, str]]:
-    """``(schema, table)`` pairs referenced by ``sql``, excluding CTE names. Empty if unparsable."""
-    parsed = _parse_single(sql, dialect=dialect)
-    if parsed is None:
-        return []
+def referenced_tables_ast(parsed: exp.Expr) -> list[tuple[str | None, str]]:
+    """``(schema, table)`` pairs referenced by an AST node, excluding CTE names."""
     ctes = {cte.alias_or_name.lower() for cte in parsed.find_all(exp.CTE)}
     seen: dict[tuple[str | None, str], None] = {}
     for table in parsed.find_all(exp.Table):
@@ -285,20 +461,36 @@ def referenced_tables(sql: str, *, dialect: str | None = None) -> list[tuple[str
     return list(seen)
 
 
-def referenced_system_catalogs(sql: str, *, dialect: str | None = None) -> list[str]:
-    """Return system-catalog or metadata table identifiers referenced in ``sql``."""
+def referenced_tables(sql: str, *, dialect: str | None = None) -> list[tuple[str | None, str]]:
+    """``(schema, table)`` pairs referenced by ``sql``, excluding CTE names. Empty if unparsable."""
+    parsed = _parse_single(sql, dialect=dialect)
+    return [] if parsed is None else referenced_tables_ast(parsed)
+
+
+def referenced_system_catalogs_ast(parsed: exp.Expr) -> list[str]:
+    """Return system-catalog or metadata table identifiers referenced in an AST node."""
     hits: list[str] = []
     seen: set[str] = set()
-    for schema, table in referenced_tables(sql, dialect=dialect):
-        schema_l = schema.lower() if schema else None
-        table_l = table.lower()
-        if (schema_l and schema_l in SYSTEM_CATALOG_SCHEMAS) or table_l in SYSTEM_CATALOG_TABLES:
+    for schema, table in referenced_tables_ast(parsed):
+        schema_parts = [p for p in (schema or "").lower().split(".") if p]
+        table_parts = [p for p in table.lower().split(".") if p]
+        bare_table = table_parts[-1] if table_parts else table.lower()
+        catalog_schemas = [*schema_parts, *table_parts[:-1]]
+        if any(p in SYSTEM_CATALOG_SCHEMAS for p in catalog_schemas) or (
+            table.lower() in SYSTEM_CATALOG_TABLES or bare_table in SYSTEM_CATALOG_TABLES
+        ):
             label = f"{schema}.{table}" if schema else table
             key = label.lower()
             if key not in seen:
                 seen.add(key)
                 hits.append(label)
     return hits
+
+
+def referenced_system_catalogs(sql: str, *, dialect: str | None = None) -> list[str]:
+    """Return system-catalog or metadata table identifiers referenced in ``sql``."""
+    parsed = _parse_single(sql, dialect=dialect)
+    return [] if parsed is None else referenced_system_catalogs_ast(parsed)
 
 
 def _col_refs(
@@ -317,16 +509,19 @@ def _col_refs(
     return list(seen)
 
 
-def projected_columns(sql: str, *, dialect: str | None = None) -> list[tuple[str | None, str]]:
+def projected_columns_ast(parsed: exp.Expr) -> list[tuple[str | None, str]]:
     """Return ``(table_or_none, column)`` referenced inside any ``SELECT`` projection list."""
-    parsed = _parse_single(sql, dialect=dialect)
-    if parsed is None:
-        return []
     aliases = _table_alias_map(parsed)
     select_exprs: list[exp.Expression] = []
     for select in parsed.find_all(exp.Select):
         select_exprs.extend(select.expressions)
     return _col_refs(select_exprs, aliases)
+
+
+def projected_columns(sql: str, *, dialect: str | None = None) -> list[tuple[str | None, str]]:
+    """Return ``(table_or_none, column)`` referenced inside any ``SELECT`` projection list."""
+    parsed = _parse_single(sql, dialect=dialect)
+    return [] if parsed is None else projected_columns_ast(parsed)
 
 
 def _visible_ctes(node: exp.Expr) -> set[str]:
@@ -343,11 +538,8 @@ def _visible_ctes(node: exp.Expr) -> set[str]:
     return ctes
 
 
-def star_projected_tables(sql: str, *, dialect: str | None = None) -> list[str]:
-    """Return physical table names selected via top-level ``SELECT *`` or ``SELECT alias.*``."""
-    parsed = _parse_single(sql, dialect=dialect)
-    if parsed is None:
-        return []
+def star_projected_tables_ast(parsed: exp.Expr) -> list[str]:
+    """Return physical table names selected via ``SELECT *`` or ``SELECT alias.*``."""
     hits: dict[str, None] = {}
     for select in parsed.find_all(exp.Select):
         ctes = _visible_ctes(select)
@@ -384,16 +576,25 @@ def star_projected_tables(sql: str, *, dialect: str | None = None) -> list[str]:
     return list(hits)
 
 
-def predicate_columns(sql: str, *, dialect: str | None = None) -> list[tuple[str | None, str]]:
-    """Return ``(table_or_none, column)`` inside WHERE/HAVING/GROUP/ORDER clauses."""
+def star_projected_tables(sql: str, *, dialect: str | None = None) -> list[str]:
+    """Return physical table names selected via top-level ``SELECT *`` or ``SELECT alias.*``."""
     parsed = _parse_single(sql, dialect=dialect)
-    if parsed is None:
-        return []
+    return [] if parsed is None else star_projected_tables_ast(parsed)
+
+
+def predicate_columns_ast(parsed: exp.Expr) -> list[tuple[str | None, str]]:
+    """Return ``(table_or_none, column)`` inside WHERE/HAVING/GROUP/ORDER clauses."""
     aliases = _table_alias_map(parsed)
     clause_nodes: list[exp.Expression] = []
     for cls in (exp.Where, exp.Having, exp.Group, exp.Order):
         clause_nodes.extend(parsed.find_all(cls))
     return _col_refs(clause_nodes, aliases)
+
+
+def predicate_columns(sql: str, *, dialect: str | None = None) -> list[tuple[str | None, str]]:
+    """Return ``(table_or_none, column)`` inside WHERE/HAVING/GROUP/ORDER clauses."""
+    parsed = _parse_single(sql, dialect=dialect)
+    return [] if parsed is None else predicate_columns_ast(parsed)
 
 
 def _is_tautological_expr(expr: exp.Expr | None) -> bool:
@@ -482,12 +683,8 @@ def _where_has_unconditioned_join_links(
     return all(bool(adj.get(ref)) for ref in unconditioned_refs)
 
 
-def check_resource_safety(sql: str, *, dialect: str | None = None) -> None:
-    """Detect structural SQL resource-exhaustion vectors (Cartesian joins, unbounded CTEs, bombs)."""
-    parsed = _parse_single(sql, dialect=dialect)
-    if parsed is None:
-        return
-
+def check_resource_safety_ast(parsed: exp.Expr) -> None:
+    """Detect structural SQL resource-exhaustion vectors on a pre-parsed AST."""
     for with_node in parsed.find_all(exp.With):
         if with_node.args.get("recursive"):
             parent_select = with_node.parent
@@ -557,6 +754,13 @@ def check_resource_safety(sql: str, *, dialect: str | None = None) -> None:
             )
 
 
+def check_resource_safety(sql: str, *, dialect: str | None = None) -> None:
+    """Detect structural SQL resource-exhaustion vectors (Cartesian joins, unbounded CTEs, bombs)."""
+    parsed = _parse_single(sql, dialect=dialect)
+    if parsed is not None:
+        check_resource_safety_ast(parsed)
+
+
 def _literal_value_str(
     node: exp.Expr,
     *,
@@ -581,6 +785,15 @@ def _literal_value_str(
         if isinstance(sql_params, Mapping) and pname and pname in sql_params:
             val = sql_params[pname]
             return (str(val) if val is not None else None), True
+        if (
+            pname.isdigit()
+            and isinstance(sql_params, Sequence)
+            and not isinstance(sql_params, (str, bytes))
+        ):
+            pos = int(pname) - 1
+            if 0 <= pos < len(sql_params):
+                val = sql_params[pos]
+                return (str(val) if val is not None else None), True
         if (
             not pname
             and isinstance(sql_params, Sequence)
@@ -782,20 +995,16 @@ def _analyze_tenant_predicate(
     return set(), [], None
 
 
-def check_tenant_isolation(
-    sql: str,
+def check_tenant_isolation_ast(
+    parsed: exp.Expr,
     *,
     tenant_column: str,
     allowed_tenants: Iterable[str] = (),
     scoped_tables: Iterable[str] | None = None,
     sql_params: Mapping[str, Any] | Sequence[Any] | None = None,
-    dialect: str | None = None,
+    placeholder_positions: dict[int, int] | None = None,
 ) -> None:
     """Verify every query touching tenant-scoped physical tables isolates by ``tenant_column``."""
-    parsed = _parse_single(sql, dialect=dialect)
-    if parsed is None:
-        return
-
     norm_spec = tenant_column.strip().strip('"').strip("`").lower()
     if "." in norm_spec:
         spec_tbl, tenant_col = norm_spec.rsplit(".", 1)
@@ -817,12 +1026,11 @@ def check_tenant_isolation(
     allowed_list = [str(v) for v in allowed_tenants if str(v) != ""]
     allowed_set: set[str] | None = set(allowed_list) if allowed_list else None
 
-    placeholder_positions: dict[int, int] = {}
-    q_idx = 0
-    for node in parsed.walk():
-        if isinstance(node, exp.Placeholder) and node.this is None and node.name in ("", "?"):
-            placeholder_positions[id(node)] = q_idx
-            q_idx += 1
+    positions = (
+        placeholder_positions
+        if placeholder_positions is not None
+        else _build_placeholder_positions(parsed)
+    )
 
     for select in parsed.find_all(exp.Select):
         ctes = _visible_ctes(select)
@@ -880,7 +1088,7 @@ def check_tenant_isolation(
                 default_alias=default_alias,
                 allowed_set=allowed_set,
                 sql_params=sql_params,
-                placeholder_positions=placeholder_positions,
+                placeholder_positions=positions,
             )
             if err:
                 raise SQLGuardError(err, "bola")
@@ -908,8 +1116,553 @@ def check_tenant_isolation(
             )
 
 
+def check_tenant_isolation(
+    sql: str,
+    *,
+    tenant_column: str,
+    allowed_tenants: Iterable[str] = (),
+    scoped_tables: Iterable[str] | None = None,
+    sql_params: Mapping[str, Any] | Sequence[Any] | None = None,
+    dialect: str | None = None,
+) -> None:
+    """Verify every query touching tenant-scoped physical tables isolates by ``tenant_column``."""
+    parsed = _parse_single(sql, dialect=dialect)
+    if parsed is not None:
+        check_tenant_isolation_ast(
+            parsed,
+            tenant_column=tenant_column,
+            allowed_tenants=allowed_tenants,
+            scoped_tables=scoped_tables,
+            sql_params=sql_params,
+        )
+
+
 def _first_write(statement: Any) -> exp.Expression | None:
     for node in statement.walk():
         if isinstance(node, _WRITE_TYPES):
             return node
     return None
+
+
+def _is_tautology_where(expr: exp.Expr | None) -> bool:
+    """Detect missing or trivially true predicates like ``WHERE 1=1`` / ``WHERE TRUE``."""
+    if expr is None:
+        return True
+    cur = expr
+    while isinstance(cur, exp.Paren):
+        cur = cur.this
+    if isinstance(cur, exp.Boolean):
+        return bool(cur.this)
+    if isinstance(cur, exp.EQ):
+        return cur.left.sql() == cur.right.sql()
+    if isinstance(cur, exp.And):
+        return _is_tautology_where(cur.left) and _is_tautology_where(cur.right)
+    if isinstance(cur, exp.Or):
+        return _is_tautology_where(cur.left) or _is_tautology_where(cur.right)
+    return False
+
+
+_DDL_TYPES: tuple[type[exp.Expression], ...] = tuple(
+    getattr(exp, name)
+    for name in ("Drop", "Create", "Alter", "TruncateTable", "Grant", "Revoke", "Copy")
+    if hasattr(exp, name)
+)
+_DML_OP_MAP: dict[type[exp.Expression], str] = {
+    exp.Insert: "insert",
+    exp.Update: "update",
+    exp.Delete: "delete",
+    exp.Merge: "merge",
+}
+
+
+def _extract_insert_select_branches(query: exp.Query) -> list[exp.Select]:
+    """Return every leaf ``Select`` inside a ``SELECT``/``UNION`` AST."""
+    branches: list[exp.Select] = []
+    if isinstance(query, exp.Select):
+        branches.append(query)
+    elif isinstance(query, exp.Union):
+        for side in (query.left, query.right):
+            if isinstance(side, exp.Query):
+                branches.extend(_extract_insert_select_branches(side))
+    return branches
+
+
+def check_write_policy_statements(
+    statements: Sequence[exp.Expr],
+    *,
+    writable_tables: Iterable[str] = (),
+    allowed_operations: Iterable[str] = ("insert", "update", "delete"),
+    require_where: bool = True,
+    allow_ddl: bool = False,
+    tenant_column: str | None = None,
+    allowed_tenants: Iterable[str] = (),
+    scoped_tables: Iterable[str] | None = None,
+    sql_params: Mapping[str, Any] | Sequence[Any] | None = None,
+    placeholder_positions: dict[int, int] | None = None,
+    forbidden_functions: Iterable[str] = (),
+) -> list[exp.Expr]:
+    """Validate pre-parsed AST ``statements`` against a scoped ``WritePolicyConfig``."""
+    if not statements:
+        raise SQLGuardError("the SQL statement is empty", "empty")
+
+    allowed_ops = {op.strip().lower() for op in allowed_operations if op.strip()}
+    writable_set = {
+        t.strip().strip('"').strip("`").lower().rsplit(".", 1)[-1]
+        for t in writable_tables
+        if t.strip()
+    }
+    blocked_fns = DANGEROUS_FUNCTIONS | {f.lower() for f in forbidden_functions}
+
+    norm_spec = tenant_column.strip().strip('"').strip("`").lower() if tenant_column else None
+    spec_tbl: str | None = None
+    norm_tenant: str | None = None
+    if norm_spec:
+        if "." in norm_spec:
+            spec_tbl, norm_tenant = norm_spec.rsplit(".", 1)
+            spec_tbl = spec_tbl.rsplit(".", 1)[-1]
+        else:
+            norm_tenant = norm_spec
+    scoped_set: set[str] | None = (
+        {
+            t.strip().strip('"').strip("`").lower().rsplit(".", 1)[-1]
+            for t in scoped_tables
+            if t and t.strip()
+        }
+        if scoped_tables is not None
+        else None
+    )
+    if spec_tbl is not None:
+        scoped_set = ({spec_tbl} & scoped_set) if scoped_set is not None else {spec_tbl}
+
+    allowed_tenant_list = [str(v) for v in allowed_tenants if str(v) != ""]
+    allowed_tenant_set = set(allowed_tenant_list) if allowed_tenant_list else None
+
+    for stmt in statements:
+        positions = (
+            placeholder_positions
+            if placeholder_positions is not None
+            else _build_placeholder_positions(stmt)
+        )
+        for func in stmt.find_all(exp.Func):
+            fname = (func.name if isinstance(func, exp.Anonymous) else func.sql_name()).lower()
+            if fname in blocked_fns:
+                raise SQLGuardError(f"the function '{fname}' is not allowed", "function")
+
+        if isinstance(stmt, _DDL_TYPES):
+            if not allow_ddl:
+                kind = type(stmt).__name__.upper()
+                raise SQLGuardError(f"DDL statement ({kind}) is forbidden by write_policy", "write")
+            continue
+
+        if isinstance(stmt, exp.Query):
+            inner_write = _first_write(stmt)
+            if inner_write is not None:
+                kind = type(inner_write).__name__.upper()
+                raise SQLGuardError(f"nested write ({kind}) in query is forbidden", "write")
+            continue
+
+        op_name = next((name for cls, name in _DML_OP_MAP.items() if isinstance(stmt, cls)), None)
+        if op_name is None:
+            kind = type(stmt).__name__.upper()
+            raise SQLGuardError(f"statement ({kind}) is not allowed by write_policy", "write")
+        if op_name not in allowed_ops:
+            raise SQLGuardError(
+                f"write operation '{op_name.upper()}' is not permitted by write_policy", "write"
+            )
+
+        target_tbl_node = stmt.this if isinstance(stmt.this, exp.Table) else stmt.find(exp.Table)
+        target_tbl = target_tbl_node.name.lower() if target_tbl_node else ""
+        if writable_set and target_tbl not in writable_set:
+            raise SQLGuardError(
+                f"table '{target_tbl or 'unknown'}' is not in write_policy.writable_tables",
+                "write",
+            )
+
+        if op_name in ("update", "delete") and require_where:
+            where_node = stmt.args.get("where")
+            if not isinstance(where_node, exp.Where) or _is_tautology_where(where_node.this):
+                raise SQLGuardError(
+                    f"{op_name.upper()} on '{target_tbl}' requires a non-trivial WHERE clause",
+                    "write",
+                )
+
+        table_requires_tenant = bool(
+            norm_tenant
+            and target_tbl_node is not None
+            and allowed_tenant_set is not None
+            and (scoped_set is None or target_tbl in scoped_set)
+        )
+        if (
+            table_requires_tenant
+            and norm_tenant is not None
+            and target_tbl_node is not None
+            and allowed_tenant_set is not None
+        ):
+            if op_name in ("update", "delete"):
+                where_node = stmt.args.get("where")
+                where_expr = where_node.this if isinstance(where_node, exp.Where) else None
+                alias = (target_tbl_node.alias or target_tbl).lower()
+                alias_map = {alias: target_tbl}
+                scoped, _, err = _analyze_tenant_predicate(
+                    where_expr,
+                    tenant_col=norm_tenant,
+                    alias_to_table=alias_map,
+                    default_alias=alias,
+                    allowed_set=allowed_tenant_set,
+                    sql_params=sql_params,
+                    placeholder_positions=positions,
+                )
+                if err:
+                    raise SQLGuardError(err, "bola")
+                if alias not in scoped:
+                    raise SQLGuardError(
+                        f"{op_name.upper()} on '{target_tbl}' is missing required '{norm_tenant}' scope",
+                        "bola",
+                    )
+                # Also prevent cross-tenant reassignment via UPDATE SET tenant_col = 'other'.
+                if op_name == "update" and isinstance(stmt, exp.Update):
+                    for assign in stmt.expressions:
+                        if (
+                            isinstance(assign, exp.EQ)
+                            and isinstance(assign.left, exp.Column)
+                            and assign.left.name.lower() == norm_tenant
+                        ):
+                            lit, _ = _literal_value_str(
+                                assign.right,
+                                sql_params=sql_params,
+                                placeholder_positions=positions,
+                            )
+                            if lit is None or lit not in allowed_tenant_set:
+                                raise SQLGuardError(
+                                    f"UPDATE on '{target_tbl}' cannot reassign '{norm_tenant}' to '{lit}'",
+                                    "bola",
+                                )
+            elif op_name == "insert" and isinstance(stmt, exp.Insert):
+                schema_node = stmt.this if isinstance(stmt.this, exp.Schema) else None
+                cols = (
+                    [c.name.lower() for c in (schema_node.expressions or []) if hasattr(c, "name")]
+                    if schema_node
+                    else []
+                )
+                if not cols or norm_tenant not in cols:
+                    raise SQLGuardError(
+                        f"INSERT into '{target_tbl}' must explicitly specify '{norm_tenant}' column",
+                        "bola",
+                    )
+                idx = cols.index(norm_tenant)
+                src_expr = stmt.expression
+                if isinstance(src_expr, exp.Values) and src_expr.expressions:
+                    for tup in src_expr.expressions:
+                        if not isinstance(tup, exp.Tuple) or idx >= len(tup.expressions):
+                            raise SQLGuardError(
+                                f"INSERT into '{target_tbl}' row tuple misses '{norm_tenant}' value",
+                                "bola",
+                            )
+                        lit, _ = _literal_value_str(
+                            tup.expressions[idx],
+                            sql_params=sql_params,
+                            placeholder_positions=positions,
+                        )
+                        if lit is None or lit not in allowed_tenant_set:
+                            raise SQLGuardError(
+                                f"INSERT into '{target_tbl}' specifies unauthorized '{norm_tenant}' value '{lit}'",
+                                "bola",
+                            )
+                elif isinstance(src_expr, exp.Query):
+                    branches = _extract_insert_select_branches(src_expr)
+                    if not branches:
+                        raise SQLGuardError(
+                            f"INSERT ... SELECT into '{target_tbl}' could not verify '{norm_tenant}' projection",
+                            "bola",
+                        )
+                    for sel in branches:
+                        if idx >= len(sel.expressions):
+                            raise SQLGuardError(
+                                f"INSERT ... SELECT into '{target_tbl}' misses '{norm_tenant}' projection",
+                                "bola",
+                            )
+                        proj = sel.expressions[idx]
+                        unaliased = proj.this if isinstance(proj, exp.Alias) else proj
+                        lit, _ = _literal_value_str(
+                            unaliased,
+                            sql_params=sql_params,
+                            placeholder_positions=positions,
+                        )
+                        if lit is None or lit not in allowed_tenant_set:
+                            raise SQLGuardError(
+                                f"INSERT ... SELECT into '{target_tbl}' specifies unauthorized '{norm_tenant}' value '{lit}'",
+                                "bola",
+                            )
+                else:
+                    raise SQLGuardError(
+                        f"INSERT into '{target_tbl}' uses unsupported source without verified '{norm_tenant}'",
+                        "bola",
+                    )
+            elif op_name == "merge":
+                raise SQLGuardError(
+                    f"MERGE on '{target_tbl}' is not permitted under strict '{norm_tenant}' isolation",
+                    "bola",
+                )
+
+    return list(statements)
+
+
+def check_write_policy(
+    sql: str,
+    *,
+    writable_tables: Iterable[str] = (),
+    allowed_operations: Iterable[str] = ("insert", "update", "delete"),
+    require_where: bool = True,
+    allow_ddl: bool = False,
+    tenant_column: str | None = None,
+    allowed_tenants: Iterable[str] = (),
+    scoped_tables: Iterable[str] | None = None,
+    sql_params: Mapping[str, Any] | Sequence[Any] | None = None,
+    dialect: str | None = None,
+    forbidden_functions: Iterable[str] = (),
+) -> list[exp.Expr]:
+    """Validate DML/read statements against a scoped ``WritePolicyConfig``."""
+    statements = parse_statements_for_guard(sql, dialect=dialect)
+    return check_write_policy_statements(
+        statements,
+        writable_tables=writable_tables,
+        allowed_operations=allowed_operations,
+        require_where=require_where,
+        allow_ddl=allow_ddl,
+        tenant_column=tenant_column,
+        allowed_tenants=allowed_tenants,
+        scoped_tables=scoped_tables,
+        sql_params=sql_params,
+        forbidden_functions=forbidden_functions,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class BlastCountPlan:
+    """Deterministic row-count pre-flight plan for writable DML statements."""
+
+    op: str
+    table: str
+    count_sql: str | None = None
+    static_row_count: int | None = None
+    kept_q_indices: tuple[int, ...] = ()
+    kept_named_keys: tuple[str, ...] = ()
+    kept_pg_indices: tuple[int, ...] = ()  # 0-based original param indices in new $1..$k order
+    unsupported_reason: str | None = None
+
+
+def _collect_placeholders(
+    nodes: Iterable[exp.Expr | None],
+    stmt_q_positions: dict[int, int],
+) -> tuple[tuple[int, ...], tuple[str, ...]]:
+    q_indices: list[int] = []
+    named_keys: list[str] = []
+    seen_named: set[str] = set()
+    for root in nodes:
+        if root is None:
+            continue
+        for child in iter_sql_order(root):
+            if isinstance(child, exp.Placeholder):
+                if child.this is None and child.name in ("", "?"):
+                    pos = stmt_q_positions.get(id(child))
+                    if pos is not None:
+                        q_indices.append(pos)
+                else:
+                    raw_name = child.name if child.name and child.name != "?" else ""
+                    pname = raw_name or (
+                        child.this.name
+                        if isinstance(child.this, exp.Identifier)
+                        else (str(child.this) if child.this is not None else "")
+                    )
+                    if pname and not pname.isdigit() and pname not in seen_named:
+                        seen_named.add(pname)
+                        named_keys.append(pname)
+    return tuple(q_indices), tuple(named_keys)
+
+
+def _renumber_pg_parameters(query: exp.Expr) -> tuple[int, ...]:
+    """Renumber numeric ``$N`` parameters (both ``Parameter`` and numeric ``Placeholder``)."""
+    old_to_new: dict[int, int] = {}
+    ordered_old_zero_based: list[int] = []
+    for node in iter_sql_order(query):
+        if isinstance(node, exp.Parameter):
+            raw_idx = node.this.this if isinstance(node.this, exp.Literal) else None
+            if raw_idx is None or not str(raw_idx).isdigit():
+                raise ValueError("non-numeric positional $parameter in write statement")
+            old_one = int(str(raw_idx))
+            if old_one <= 0:
+                raise ValueError(f"invalid positional parameter index ${old_one}")
+            if old_one not in old_to_new:
+                new_one = len(old_to_new) + 1
+                old_to_new[old_one] = new_one
+                ordered_old_zero_based.append(old_one - 1)
+            else:
+                new_one = old_to_new[old_one]
+            node.set("this", exp.Literal.number(new_one))
+        elif isinstance(node, exp.Placeholder):
+            raw_name = node.name if node.name and node.name != "?" else ""
+            pname = raw_name or (
+                node.this.name
+                if isinstance(node.this, exp.Identifier)
+                else (str(node.this) if node.this is not None else "")
+            )
+            if pname.isdigit():
+                old_one = int(pname)
+                if old_one <= 0:
+                    raise ValueError(f"invalid positional parameter index ${old_one}")
+                if old_one not in old_to_new:
+                    new_one = len(old_to_new) + 1
+                    old_to_new[old_one] = new_one
+                    ordered_old_zero_based.append(old_one - 1)
+                else:
+                    new_one = old_to_new[old_one]
+                if node.this is not None:
+                    node.set("this", str(new_one))
+                if node.name and node.name != "?":
+                    node.set("name", str(new_one))
+    return tuple(ordered_old_zero_based)
+
+
+def build_write_blast_count_plan(
+    stmt: exp.Expr,
+    *,
+    dialect: str | None = None,
+) -> BlastCountPlan:
+    """Build a fail-closed blast-radius estimation plan for ``INSERT``/``UPDATE``/``DELETE``/``MERGE``."""
+    op_name = next((name for cls, name in _DML_OP_MAP.items() if isinstance(stmt, cls)), None)
+    if op_name is None:
+        return BlastCountPlan(op="unknown", table="", unsupported_reason="unsupported write AST")
+
+    target_tbl_node = stmt.this if isinstance(stmt.this, exp.Table) else stmt.find(exp.Table)
+    target_tbl = target_tbl_node.name.lower() if target_tbl_node and target_tbl_node.name else ""
+
+    if op_name == "merge":
+        return BlastCountPlan(
+            op="merge",
+            table=target_tbl,
+            unsupported_reason="MERGE row count cannot be safely bounded pre-flight",
+        )
+
+    stmt_q_positions = _build_placeholder_positions(stmt)
+
+    if op_name == "insert" and isinstance(stmt, exp.Insert):
+        src_expr = stmt.expression
+        if isinstance(src_expr, exp.Values):
+            return BlastCountPlan(
+                op="insert",
+                table=target_tbl,
+                static_row_count=len(src_expr.expressions or []),
+            )
+        if isinstance(src_expr, exp.Query):
+            query = exp.select(exp.Count(this=exp.Star())).from_(
+                exp.Subquery(
+                    this=src_expr.copy(), alias=exp.TableAlias(this=exp.to_identifier("_mz_ins"))
+                )
+            )
+            with_node = stmt.args.get("with_")
+            if isinstance(with_node, exp.With):
+                query.set("with_", with_node.copy())
+            q_indices, named_keys = _collect_placeholders([with_node, src_expr], stmt_q_positions)
+            try:
+                pg_indices = _renumber_pg_parameters(query)
+            except ValueError as exc:
+                return BlastCountPlan(op="insert", table=target_tbl, unsupported_reason=str(exc))
+            return BlastCountPlan(
+                op="insert",
+                table=target_tbl,
+                count_sql=query.sql(dialect=dialect),
+                kept_q_indices=q_indices,
+                kept_named_keys=named_keys,
+                kept_pg_indices=pg_indices,
+            )
+        return BlastCountPlan(
+            op="insert",
+            table=target_tbl,
+            unsupported_reason="INSERT source cannot be counted deterministically",
+        )
+
+    if not isinstance(stmt, (exp.Update, exp.Delete)):
+        return BlastCountPlan(op=op_name, table=target_tbl, unsupported_reason="unsupported DML")
+
+    if (
+        stmt.args.get("limit") is not None
+        or stmt.args.get("order") is not None
+        or stmt.args.get("cluster")
+        or target_tbl_node is None
+        or not target_tbl
+    ):
+        return BlastCountPlan(
+            op=op_name,
+            table=target_tbl,
+            unsupported_reason=f"{op_name.upper()} with LIMIT/ORDER/CLUSTER or missing target table is unsupported for blast-radius counting",
+        )
+
+    # Reject multi-table DELETE syntax (e.g. DELETE t1, t2 FROM ...) that cannot map to a single target.
+    if isinstance(stmt, exp.Delete) and stmt.args.get("tables"):
+        return BlastCountPlan(
+            op="delete",
+            table=target_tbl,
+            unsupported_reason="multi-table DELETE is unsupported for blast-radius counting",
+        )
+
+    query = exp.select(exp.Count(this=exp.Star())).from_(target_tbl_node.copy())
+    kept_branches: list[exp.Expr | None] = []
+
+    with_node = stmt.args.get("with_")
+    if isinstance(with_node, exp.With):
+        query.set("with_", with_node.copy())
+        kept_branches.append(with_node)
+
+    from_node = stmt.args.get("from_")
+    if isinstance(from_node, exp.From):
+        kept_branches.append(from_node)
+        if from_node.this is not None:
+            query = query.join(from_node.this.copy(), join_type="CROSS")
+        for extra_expr in from_node.expressions or []:
+            query = query.join(extra_expr.copy(), join_type="CROSS")
+
+    using_items = stmt.args.get("using")
+    if isinstance(using_items, list) and using_items:
+        for u_item in using_items:
+            if isinstance(u_item, exp.Expr):
+                kept_branches.append(u_item)
+                query = query.join(u_item.copy(), join_type="CROSS")
+
+    extra_joins = stmt.args.get("joins")
+    if isinstance(extra_joins, list) and extra_joins:
+        for j in extra_joins:
+            if isinstance(j, exp.Expr):
+                kept_branches.append(j)
+                query = query.join(j.copy())
+
+    where_node = stmt.args.get("where")
+    if isinstance(where_node, exp.Where) and where_node.this is not None:
+        kept_branches.append(where_node)
+        query = query.where(where_node.this.copy())
+
+    q_indices, named_keys = _collect_placeholders(kept_branches, stmt_q_positions)
+    try:
+        pg_indices = _renumber_pg_parameters(query)
+    except ValueError as exc:
+        return BlastCountPlan(op=op_name, table=target_tbl, unsupported_reason=str(exc))
+
+    return BlastCountPlan(
+        op=op_name,
+        table=target_tbl,
+        count_sql=query.sql(dialect=dialect),
+        kept_q_indices=q_indices,
+        kept_named_keys=named_keys,
+        kept_pg_indices=pg_indices,
+    )
+
+
+def build_write_blast_count_sql(
+    stmt: exp.Expr,
+    *,
+    dialect: str | None = None,
+) -> tuple[str, str, str] | None:
+    """Build ``(op, table, SELECT COUNT(*) FROM ...)`` for ``UPDATE``/``DELETE`` blast estimation."""
+    plan = build_write_blast_count_plan(stmt, dialect=dialect)
+    if plan.unsupported_reason is not None or plan.count_sql is None:
+        return None
+    return plan.op, plan.table, plan.count_sql

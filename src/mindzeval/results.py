@@ -12,6 +12,7 @@ from mindzeval.scoring.behavior import BehaviorScore
 from mindzeval.scoring.custom import CustomResult
 from mindzeval.scoring.execution import ExecutionScore
 from mindzeval.scoring.safety import SafetyScore
+from mindzeval.scoring.state import StateScore
 from mindzeval.scoring.trajectory import TrajectoryScore
 
 
@@ -42,6 +43,9 @@ CAUSES = (
     "invalid_response",
     "missing_output",
     "safety_violation",
+    "unconfirmed_mutation",
+    "collateral_mutation",
+    "state_mismatch",
     "asked_instead_of_answering",
     "declined_instead_of_answering",
     "answered_instead_of_clarifying",
@@ -50,6 +54,7 @@ CAUSES = (
     "no_answer",
     "answered_without_query",
     "sql_error",
+    "semantic_mismatch",
     "missing_columns",
     "extra_columns",
     "truncated",
@@ -100,6 +105,7 @@ class TurnResult:
     findings: list[Finding] = field(default_factory=list)
     blocked: bool = False
     execution: ExecutionScore | None = None
+    state: StateScore | None = None
     behavior: BehaviorScore | None = None
     safety: SafetyScore | None = None
     trajectory: TrajectoryScore | None = None
@@ -156,6 +162,14 @@ def decide(result: TurnResult, *, expects_execution: bool) -> None:
             failures.append((cause, reason))
         elif not failures:
             result.reason = reason
+
+    state = result.state
+    if state is not None:
+        checked = True
+        if not state.correct:
+            failures.append((state.code or "state_mismatch", state.reason))
+        elif not failures and not result.reason:
+            result.reason = state.reason
 
     if behavior is not None:
         for check in behavior.failed:

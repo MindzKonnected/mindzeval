@@ -31,7 +31,9 @@ from mindzeval.adapters.base import (
 from mindzeval.schema.config import HttpAgentConfig, ResponseMapping
 from mindzeval.schema.response import AgentResponse
 
-_PLACEHOLDER = re.compile(r"\{(question|history|session_id|case_id|turn|params(?:\.[\w.]+)?)\}")
+_PLACEHOLDER = re.compile(
+    r"\{(question|history|session_id|case_id|turn|actor|params(?:\.[\w.]+)?)\}"
+)
 _MISSING = object()
 
 
@@ -55,6 +57,16 @@ class HttpAdapter(Adapter):
             }
         )
         headers = {"Accept": "application/json", **config.headers}
+        if request.actor is not None:
+            if request.actor.token:
+                headers.setdefault("Authorization", f"Bearer {request.actor.token}")
+            if request.actor.role:
+                headers.setdefault("X-Actor-Role", request.actor.role)
+            if request.actor.tenant_id:
+                headers.setdefault("X-Tenant-Id", request.actor.tenant_id)
+            if request.actor.user_id:
+                headers.setdefault("X-Actor-Id", request.actor.user_id)
+            headers.update(request.actor.headers)
         try:
             if config.method == "GET":
                 params = body if isinstance(body, dict) else None
@@ -135,6 +147,9 @@ def map_response(payload: Any, mapping: ResponseMapping) -> dict[str, Any]:
                 AgentErrorKind.INVALID_RESPONSE,
                 f"unknown status {status!r}; map it with agent.response.status_map",
             )
+    for opt_key in ("sql_history", "retrieved_context", "semantic_query"):
+        if opt_key not in out and isinstance(payload, dict) and payload.get(opt_key) is not None:
+            out[opt_key] = payload[opt_key]
     return out
 
 
@@ -174,6 +189,14 @@ def render_template(template: Any, values: dict[str, Any]) -> Any:
 
 
 def _template_values(request: AgentRequest) -> dict[str, Any]:
+    actor_dict: dict[str, Any] | None = None
+    if request.actor is not None:
+        actor_dict = {
+            "user_id": request.actor.user_id,
+            "role": request.actor.role,
+            "tenant_id": request.actor.tenant_id,
+            "scopes": list(request.actor.scopes),
+        }
     return {
         "question": request.question,
         "history": [m.as_dict() for m in request.history],
@@ -181,6 +204,7 @@ def _template_values(request: AgentRequest) -> dict[str, Any]:
         "case_id": request.case_id,
         "turn": request.turn,
         "params": dict(request.params),
+        "actor": actor_dict,
     }
 
 

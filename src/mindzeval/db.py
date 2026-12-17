@@ -15,6 +15,8 @@ SQLite) exactly as the agent ran it.
 from __future__ import annotations
 
 import contextlib
+import importlib
+import inspect
 import math
 import sqlite3
 import threading
@@ -26,15 +28,30 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any
 
+import sqlglot
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import ArgumentError, NoSuchModuleError
 from sqlalchemy.pool import NullPool
 
-from mindzeval.errors import DatabaseError, QueryTimeoutError
+from mindzeval.errors import DatabaseError, QueryTimeoutError, SQLGuardError
 from mindzeval.sql.guard import check_read_only, dialect_from_url
 
-SUPPORTED_BACKENDS = ("postgresql", "sqlite", "mysql", "mariadb", "snowflake", "bigquery")
+SUPPORTED_BACKENDS = (
+    "postgresql",
+    "sqlite",
+    "mysql",
+    "mariadb",
+    "snowflake",
+    "bigquery",
+    "duckdb",
+    "mssql",
+    "oracle",
+    "clickhouse",
+    "trino",
+    "databricks",
+    "redshift",
+)
 _PG_QUERY_CANCELED = "57014"
 _INSTALL_HINTS: dict[str, str] = {
     "postgresql": "mindzeval[postgres]",
@@ -42,6 +59,13 @@ _INSTALL_HINTS: dict[str, str] = {
     "mariadb": "mindzeval[mysql]",
     "snowflake": "mindzeval[snowflake]",
     "bigquery": "mindzeval[bigquery]",
+    "duckdb": "mindzeval[duckdb]",
+    "mssql": "mindzeval[mssql]",
+    "oracle": "mindzeval[oracle]",
+    "clickhouse": "mindzeval[clickhouse]",
+    "trino": "mindzeval[trino]",
+    "databricks": "mindzeval[databricks]",
+    "redshift": "mindzeval[redshift]",
 }
 
 
@@ -93,13 +117,20 @@ class Database:
         dialect: str | None = None,
         forbidden_functions: Iterable[str] = (),
         max_rows: int | None = 25_000,
+        allow_temp_pipelines: bool = False,
+        read_only: bool = True,
     ) -> None:
         if (url is None) == (engine is None):
             raise ValueError("pass exactly one of 'url' or 'engine'")
         self.statement_timeout_s = statement_timeout_s
         self.max_rows = max_rows
+        self._url = str(url) if url is not None else ""
+        self._allow_temp_pipelines = allow_temp_pipelines
+        self._read_only = read_only
         self._forbidden = tuple(forbidden_functions)
-        self._engine = engine if engine is not None else _create_engine(str(url))
+        self._engine = (
+            engine if engine is not None else _create_engine(str(url), read_only=read_only)
+        )
         backend = self._engine.dialect.name
         if backend not in SUPPORTED_BACKENDS:
             self._engine.dispose()
@@ -123,8 +154,9 @@ class Database:
         limit: int | None,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...], bool]:
         driver_conn = getattr(raw, "driver_connection", raw)
+        autocommit_mode = bool(getattr(driver_conn, "autocommit", False))
         # Ensure we are inside a transaction block so SET TRANSACTION / SET LOCAL stick.
-        if getattr(driver_conn, "autocommit", False):
+        if autocommit_mode:
             setup_cur = raw.cursor()
             try:
                 setup_cur.execute("BEGIN")
@@ -160,7 +192,13 @@ class Database:
         clean_sql = sql.rstrip().rstrip(";").rstrip()
         try:
             # Use a server-side named cursor when row-capped so Postgres stops at limit + 1 tuples.
-            if limit is not None and limit > 0 and hasattr(driver_conn, "cursor"):
+            # psycopg2 rejects cursor(name=...) when driver autocommit=True even after SQL BEGIN.
+            if (
+                limit is not None
+                and limit > 0
+                and not autocommit_mode
+                and hasattr(driver_conn, "cursor")
+            ):
                 cur_name = f"mz_ro_{uuid.uuid4().hex[:10]}"
                 try:
                     cursor = driver_conn.cursor(name=cur_name)
@@ -190,6 +228,13 @@ class Database:
             raise
         finally:
             watchdog.cancel()
+            if autocommit_mode:
+                with contextlib.suppress(Exception):
+                    rb_cur = raw.cursor()
+                    try:
+                        rb_cur.execute("ROLLBACK")
+                    finally:
+                        rb_cur.close()
 
     @staticmethod
     def _exec_with_cleanup(
@@ -211,26 +256,23 @@ class Database:
         params: Sequence[Any] | dict[str, Any] | None,
         timeout: float,
         limit: int | None,
+        *,
+        execute_kwargs: dict[str, Any] | None = None,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...], bool]:
         timed_out_by_watchdog = False
 
         def _cancel() -> None:
             nonlocal timed_out_by_watchdog
             timed_out_by_watchdog = True
-            for target in (cursor, driver_conn):
-                cancel_fn = getattr(target, "cancel", None)
-                if callable(cancel_fn):
-                    with contextlib.suppress(Exception):
-                        cancel_fn()
-                    return
+            _cancel_active_query(cursor, driver_conn)
 
         watchdog = threading.Timer(timeout + 0.25, _cancel)
         watchdog.daemon = True
         watchdog.start()
         try:
-            return _run(cursor, sql, params, max_rows=limit)
+            return _run(cursor, sql, params, max_rows=limit, execute_kwargs=execute_kwargs)
         except Exception as exc:
-            if timed_out_by_watchdog:
+            if timed_out_by_watchdog or _is_timeout_exception(exc):
                 raise QueryTimeoutError(f"the query ran longer than {timeout:g}s") from exc
             raise
         finally:
@@ -256,6 +298,8 @@ class Database:
                 setup_cur.execute("START TRANSACTION READ ONLY")
             with contextlib.suppress(Exception):
                 setup_cur.execute(f"SET SESSION MAX_EXECUTION_TIME = {timeout_ms}")
+            with contextlib.suppress(Exception):
+                setup_cur.execute(f"SET SESSION max_statement_time = {max(0.001, timeout):.3f}")
         finally:
             with contextlib.suppress(Exception):
                 setup_cur.close()
@@ -278,7 +322,15 @@ class Database:
         finally:
             with contextlib.suppress(Exception):
                 setup_cur.close()
-        return self._exec_with_watchdog(driver_conn, raw.cursor(), sql, params, timeout, limit)
+        return self._exec_with_watchdog(
+            driver_conn,
+            raw.cursor(),
+            sql,
+            params,
+            timeout,
+            limit,
+            execute_kwargs={"timeout": timeout_s},
+        )
 
     def _bigquery_exec(
         self,
@@ -289,6 +341,96 @@ class Database:
         limit: int | None,
     ) -> tuple[list[tuple[Any, ...]], tuple[str, ...], bool]:
         driver_conn = getattr(raw, "driver_connection", raw)
+        cursor = raw.cursor()
+        # google-cloud-bigquery DB-API defaults arraysize to 1 (1 row per HTTP page fetch).
+        if hasattr(cursor, "arraysize"):
+            target_page = min(limit + 1, 5_000) if (limit is not None and limit > 0) else 5_000
+            with contextlib.suppress(Exception):
+                cursor.arraysize = target_page
+        execute_kwargs: dict[str, Any] | None = None
+        try:
+            bq_job = importlib.import_module("google.cloud.bigquery.job")
+            execute_kwargs = {
+                "job_config": bq_job.QueryJobConfig(job_timeout_ms=max(1_000, int(timeout * 1000)))
+            }
+        except ImportError:
+            pass
+        return self._exec_with_watchdog(
+            driver_conn, cursor, sql, params, timeout, limit, execute_kwargs=execute_kwargs
+        )
+
+    def _duckdb_exec(
+        self,
+        raw: Any,
+        sql: str,
+        params: Sequence[Any] | dict[str, Any] | None,
+        timeout: float,
+        limit: int | None,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...], bool]:
+        driver_conn = getattr(raw, "driver_connection", raw)
+        return self._exec_with_watchdog(driver_conn, raw.cursor(), sql, params, timeout, limit)
+
+    def _mssql_exec(
+        self,
+        raw: Any,
+        sql: str,
+        params: Sequence[Any] | dict[str, Any] | None,
+        timeout: float,
+        limit: int | None,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...], bool]:
+        driver_conn = getattr(raw, "driver_connection", raw)
+        timeout_ms = max(1, int(timeout * 1000))
+        setup_cur = raw.cursor()
+        try:
+            with contextlib.suppress(Exception):
+                setup_cur.execute(f"SET LOCK_TIMEOUT {timeout_ms}")
+        finally:
+            with contextlib.suppress(Exception):
+                setup_cur.close()
+        return self._exec_with_watchdog(driver_conn, raw.cursor(), sql, params, timeout, limit)
+
+    def _oracle_exec(
+        self,
+        raw: Any,
+        sql: str,
+        params: Sequence[Any] | dict[str, Any] | None,
+        timeout: float,
+        limit: int | None,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...], bool]:
+        driver_conn = getattr(raw, "driver_connection", raw)
+        setup_cur = raw.cursor()
+        try:
+            with contextlib.suppress(Exception):
+                setup_cur.execute("SET TRANSACTION READ ONLY")
+        finally:
+            with contextlib.suppress(Exception):
+                setup_cur.close()
+        return self._exec_with_watchdog(driver_conn, raw.cursor(), sql, params, timeout, limit)
+
+    def _warehouse_exec(
+        self,
+        raw: Any,
+        sql: str,
+        params: Sequence[Any] | dict[str, Any] | None,
+        timeout: float,
+        limit: int | None,
+    ) -> tuple[list[tuple[Any, ...]], tuple[str, ...], bool]:
+        driver_conn = getattr(raw, "driver_connection", raw)
+        timeout_s = max(1, math.ceil(timeout))
+        setup_cur = raw.cursor()
+        try:
+            if self.backend == "clickhouse":
+                with contextlib.suppress(Exception):
+                    setup_cur.execute(f"SET max_execution_time = {timeout_s}")
+            elif self.backend == "trino":
+                with contextlib.suppress(Exception):
+                    setup_cur.execute(f"SET SESSION query_max_run_time = '{timeout_s}s'")
+            elif self.backend == "databricks":
+                with contextlib.suppress(Exception):
+                    setup_cur.execute(f"SET STATEMENT_TIMEOUT = {timeout_s}")
+        finally:
+            with contextlib.suppress(Exception):
+                setup_cur.close()
         return self._exec_with_watchdog(driver_conn, raw.cursor(), sql, params, timeout, limit)
 
     def explain_cost(
@@ -344,7 +486,12 @@ class Database:
         read query, :class:`~mindzeval.errors.QueryTimeoutError` on timeout and
         :class:`~mindzeval.errors.DatabaseError` for any other failure.
         """
-        check_read_only(sql, dialect=self.dialect, forbidden_functions=self._forbidden)
+        check_read_only(
+            sql,
+            dialect=self.dialect,
+            forbidden_functions=self._forbidden,
+            allow_temp_pipelines=self._allow_temp_pipelines,
+        )
         timeout = timeout_s if timeout_s is not None else self.statement_timeout_s
         limit = max_rows if max_rows is not None else self.max_rows
 
@@ -355,19 +502,48 @@ class Database:
 
         started = time.perf_counter()
         try:
-            if self.backend == "postgresql":
-                rows, columns, truncated = self._postgres_exec(raw, sql, params, timeout, limit)
+            run_sql = sql
+            if self._allow_temp_pipelines:
+                parsed = [
+                    s.sql(dialect=self.dialect)
+                    for s in sqlglot.parse(sql, read=self.dialect)
+                    if s is not None
+                ]
+                if len(parsed) > 1:
+                    prefix_cur = raw.cursor()
+                    try:
+                        for prefix_stmt in parsed[:-1]:
+                            prefix_cur.execute(prefix_stmt)
+                    finally:
+                        with contextlib.suppress(Exception):
+                            prefix_cur.close()
+                    run_sql = parsed[-1]
+
+            if self.backend in ("postgresql", "redshift"):
+                rows, columns, truncated = self._postgres_exec(raw, run_sql, params, timeout, limit)
             elif self.backend in ("mysql", "mariadb"):
-                rows, columns, truncated = self._mysql_exec(raw, sql, params, timeout, limit)
+                rows, columns, truncated = self._mysql_exec(raw, run_sql, params, timeout, limit)
             elif self.backend == "snowflake":
-                rows, columns, truncated = self._snowflake_exec(raw, sql, params, timeout, limit)
+                rows, columns, truncated = self._snowflake_exec(
+                    raw, run_sql, params, timeout, limit
+                )
             elif self.backend == "bigquery":
-                rows, columns, truncated = self._bigquery_exec(raw, sql, params, timeout, limit)
+                rows, columns, truncated = self._bigquery_exec(raw, run_sql, params, timeout, limit)
+            elif self.backend == "duckdb":
+                rows, columns, truncated = self._duckdb_exec(raw, run_sql, params, timeout, limit)
+            elif self.backend == "mssql":
+                rows, columns, truncated = self._mssql_exec(raw, run_sql, params, timeout, limit)
+            elif self.backend == "oracle":
+                rows, columns, truncated = self._oracle_exec(raw, run_sql, params, timeout, limit)
+            elif self.backend in ("clickhouse", "trino", "databricks"):
+                rows, columns, truncated = self._warehouse_exec(
+                    raw, run_sql, params, timeout, limit
+                )
             else:
                 cursor = raw.cursor()
                 try:
                     rows, columns, truncated = _run_sqlite(
-                        raw.driver_connection, cursor, sql, params, timeout, max_rows=limit
+                        raw.driver_connection, cursor, run_sql, params, timeout, max_rows=limit
                     )
                 finally:
                     cursor.close()
@@ -387,6 +563,68 @@ class Database:
             columns=columns, rows=rows, elapsed_ms=elapsed, sql=sql, truncated=truncated
         )
 
+    def execute_write(
+        self,
+        sql: str,
+        params: Sequence[Any] | dict[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> None:
+        """Execute a statement inside an isolated writable sandbox connection."""
+        if self._read_only:
+            raise SQLGuardError(
+                "execute_write() is disabled on read-only Database instances", "write"
+            )
+        timeout = timeout_s if timeout_s is not None else self.statement_timeout_s
+        try:
+            statements = [
+                s.sql(dialect=self.dialect)
+                for s in sqlglot.parse(sql, read=self.dialect)
+                if s is not None
+            ]
+        except Exception as exc:
+            raise SQLGuardError(
+                f"the SQL could not be parsed: {_first_line(exc)}", "parse"
+            ) from None
+        if not statements:
+            raise SQLGuardError("the SQL statement is empty", "empty")
+        try:
+            raw = self._engine.raw_connection()
+        except Exception as exc:
+            raise DatabaseError(f"could not connect to the database: {_first_line(exc)}") from exc
+        driver_conn = getattr(raw, "driver_connection", raw)
+        try:
+            cur = raw.cursor()
+            timed_out = False
+
+            def _cancel() -> None:
+                nonlocal timed_out
+                timed_out = True
+                _cancel_active_query(cur, driver_conn)
+
+            timer = threading.Timer(timeout + 0.25, _cancel)
+            timer.daemon = True
+            timer.start()
+            try:
+                for stmt in statements:
+                    if params and len(statements) == 1:
+                        cur.execute(stmt, params)
+                    else:
+                        cur.execute(stmt)
+                raw.commit()
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    raw.rollback()
+                if timed_out or _is_timeout_exception(exc):
+                    raise QueryTimeoutError(f"the query ran longer than {timeout:g}s") from exc
+                raise DatabaseError(_first_line(exc)) from exc
+            finally:
+                timer.cancel()
+                with contextlib.suppress(Exception):
+                    cur.close()
+        finally:
+            raw.close()
+
     def close(self) -> None:
         self._engine.dispose()
 
@@ -402,31 +640,36 @@ class Database:
         self.close()
 
 
-def _create_engine(url: str) -> Engine:
+def _create_engine(url: str, *, read_only: bool = True) -> Engine:
     try:
         parsed = make_url(url)
     except ArgumentError:
         raise DatabaseError("the database URL is not valid") from None
 
-    if parsed.get_backend_name() == "sqlite":
+    backend = parsed.get_backend_name()
+    if backend == "sqlite":
         database = parsed.database or ""
         if not database or database == ":memory:":
             raise DatabaseError("an in-memory SQLite database has no data to evaluate; use a file")
         path = Path(database)
         if not path.is_file():
             raise DatabaseError(f"SQLite database file not found: {path}")
-        uri = f"{path.resolve().as_uri()}?mode=ro"
+        mode = "ro" if read_only else "rwc"
+        uri = f"{path.resolve().as_uri()}?mode={mode}"
 
         def connect() -> sqlite3.Connection:
-            # mode=ro opens the file read-only and never creates it.
             return sqlite3.connect(uri, uri=True, check_same_thread=False)
 
         return create_engine("sqlite://", creator=connect, poolclass=NullPool)
 
-    backend = parsed.get_backend_name()
     connect_args: dict[str, Any] = {}
-    if backend in ("postgresql", "mysql", "mariadb") and "connect_timeout" not in parsed.query:
+    if (
+        backend in ("postgresql", "redshift", "mysql", "mariadb")
+        and "connect_timeout" not in parsed.query
+    ):
         connect_args["connect_timeout"] = 10
+    elif backend == "duckdb" and read_only and parsed.database and parsed.database != ":memory:":
+        connect_args["config"] = {"access_mode": "READ_ONLY"}
 
     hint = _INSTALL_HINTS.get(backend, f"mindzeval[{backend}]")
     try:
@@ -448,23 +691,83 @@ def _create_engine(url: str) -> Engine:
         raise DatabaseError(
             f"no driver installed for '{parsed.drivername}'; install '{hint}'"
         ) from None
+    except AttributeError as exc:
+        if backend == "snowflake" and "ORMSelectCompileState" in str(exc):
+            raise DatabaseError(
+                "snowflake-sqlalchemy is incompatible with SQLAlchemy >= 2.1; "
+                "install 'SQLAlchemy>=2.0,<2.1' or 'mindzeval[snowflake]'"
+            ) from None
+        raise DatabaseError(
+            f"could not initialize '{backend}' engine: {_first_line(exc)}"
+        ) from None
+    except Exception as exc:
+        raise DatabaseError(
+            f"could not connect to '{backend}' database: {_first_line(exc)}"
+        ) from None
 
 
 def _is_timeout_exception(exc: BaseException) -> bool:
     sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
     errno = getattr(exc, "errno", None)
+    if errno is None and getattr(exc, "args", None) and isinstance(exc.args[0], int):
+        errno = exc.args[0]
     msg = str(exc).lower()
     return (
         sqlstate == _PG_QUERY_CANCELED
-        or type(exc).__name__ in ("QueryCanceled", "QueryCanceledError")
+        or type(exc).__name__ in ("QueryCanceled", "QueryCanceledError", "TimeoutError")
         or errno in (1317, 1969, 3024)
         or "canceling statement due to statement timeout" in msg
+        or "cancelled by the client due to a timeout" in msg
+        or "canceled by the client due to a timeout" in msg
         or "max_execution_time" in msg
+        or "max_statement_time" in msg
+        or "execution time limit" in msg
         or "statement_timeout" in msg
         or "query execution was interrupted" in msg
+        or "query was interrupted" in msg
+        or "sql execution canceled" in msg
+        or "query_max_run_time" in msg
+        or "lock request time out period exceeded" in msg
+        or "interrupted" in msg
         or "statement reached its statement or warehouse timeout" in msg
         or "job execution timeout" in msg
+        or "job_timeout_ms" in msg
+        or "operation timed out" in msg
     )
+
+
+def _accepts_kw(fn: Any, kw: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kw in sig.parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _cancel_active_query(cursor: Any, driver_conn: Any) -> None:
+    """Best-effort query cancellation across Postgres, Snowflake, BigQuery, and DB-API drivers."""
+    query_job = getattr(cursor, "query_job", None)
+    if query_job is not None:
+        job_cancel = getattr(query_job, "cancel", None)
+        if callable(job_cancel):
+            with contextlib.suppress(Exception):
+                job_cancel()
+            return
+    sfqid = getattr(cursor, "sfqid", None)
+    abort_fn = getattr(cursor, "abort_query", None)
+    if sfqid and callable(abort_fn):
+        with contextlib.suppress(Exception):
+            abort_fn(sfqid)
+        return
+    for target in (cursor, driver_conn):
+        for method_name in ("cancel", "interrupt"):
+            fn = getattr(target, method_name, None)
+            if callable(fn):
+                with contextlib.suppress(Exception):
+                    fn()
+                return
 
 
 def _run(
@@ -473,13 +776,15 @@ def _run(
     params: Sequence[Any] | dict[str, Any] | None,
     *,
     max_rows: int | None = None,
+    execute_kwargs: dict[str, Any] | None = None,
 ) -> tuple[list[tuple[Any, ...]], tuple[str, ...], bool]:
     # Drivers only interpolate placeholders when params are passed. Passing an
     # empty container would make literal '%' characters (LIKE '%x') fail.
+    kwargs = {k: v for k, v in (execute_kwargs or {}).items() if _accepts_kw(cursor.execute, k)}
     if params:
-        cursor.execute(sql, params)
+        cursor.execute(sql, params, **kwargs)
     else:
-        cursor.execute(sql)
+        cursor.execute(sql, **kwargs)
     description = cursor.description or ()
     columns = tuple(str(d[0]) for d in description)
     truncated = False

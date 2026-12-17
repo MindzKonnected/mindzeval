@@ -9,6 +9,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from mindzeval.schema.case import ActorContext
 from mindzeval.schema.response import AgentResponse
 
 
@@ -35,6 +36,8 @@ class AgentRequest:
     turn: int = 0
     params: dict[str, Any] = field(default_factory=dict)
     """Config ``params`` merged with the current matrix combination."""
+    actor: ActorContext | None = None
+    """Optional enterprise identity/RBAC context for this turn."""
 
 
 class AgentErrorKind(StrEnum):

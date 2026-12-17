@@ -1,10 +1,12 @@
 """Public data contracts: the agent result record, the case format and the config."""
 
 from mindzeval.schema.case import (
+    ActorContext,
     Case,
     CompareMode,
     Expectation,
     JudgeCriterion,
+    SemanticExpectation,
     Tolerance,
     ToleranceOverride,
     Turn,
@@ -16,20 +18,24 @@ from mindzeval.schema.config import (
     HttpAgentConfig,
     JudgeConfig,
     JudgeMetricConfig,
+    McpAgentConfig,
     OutputConfig,
     OutputsAgentConfig,
     PythonAgentConfig,
     ResponseMapping,
     SafetyConfig,
+    SandboxConfig,
     ScoringConfig,
     Severity,
     Thresholds,
     ValidationConfig,
+    WritePolicyConfig,
 )
 from mindzeval.schema.response import AgentResponse, Behavior, ToolCall, Usage
 
 __all__ = [
     "BUILTIN_JUDGE_METRICS",
+    "ActorContext",
     "AgentResponse",
     "Behavior",
     "Case",
@@ -41,12 +47,15 @@ __all__ = [
     "JudgeConfig",
     "JudgeCriterion",
     "JudgeMetricConfig",
+    "McpAgentConfig",
     "OutputConfig",
     "OutputsAgentConfig",
     "PythonAgentConfig",
     "ResponseMapping",
     "SafetyConfig",
+    "SandboxConfig",
     "ScoringConfig",
+    "SemanticExpectation",
     "Severity",
     "Thresholds",
     "Tolerance",
@@ -55,4 +64,5 @@ __all__ = [
     "Turn",
     "Usage",
     "ValidationConfig",
+    "WritePolicyConfig",
 ]

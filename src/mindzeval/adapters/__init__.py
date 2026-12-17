@@ -11,12 +11,14 @@ from mindzeval.adapters.base import (
     coerce_response,
 )
 from mindzeval.adapters.http import HttpAdapter
+from mindzeval.adapters.mcp import McpAdapter
 from mindzeval.adapters.outputs import OutputsAdapter
 from mindzeval.adapters.python import PythonAdapter, load_target
 from mindzeval.adapters.resilient import ResilientAdapter
 from mindzeval.schema.config import (
     Config,
     HttpAgentConfig,
+    McpAgentConfig,
     OutputsAgentConfig,
     PythonAgentConfig,
 )
@@ -32,6 +34,8 @@ def build_adapter(config: Config) -> Adapter:
         inner = PythonAdapter(load_target(agent.target, config.base_dir), name=agent.target)
     elif isinstance(agent, HttpAgentConfig):
         inner = HttpAdapter(agent)
+    elif isinstance(agent, McpAgentConfig):
+        inner = McpAdapter(agent)
     else:  # pragma: no cover - the union is exhaustive
         raise TypeError(f"unsupported agent config {type(agent).__name__}")
     return ResilientAdapter(
@@ -48,6 +52,7 @@ __all__ = [
     "AgentErrorKind",
     "AgentRequest",
     "HttpAdapter",
+    "McpAdapter",
     "Message",
     "OutputsAdapter",
     "PythonAdapter",

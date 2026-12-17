@@ -4,6 +4,27 @@ All notable changes to MindzEval are recorded here. The project follows
 [semantic versioning](https://semver.org/); until `1.0` the public interfaces may change
 between minor versions.
 
+## [0.4.0] - 2026-12-17
+
+### Added
+- **Writable / CRUD Agent Evaluation (`sandbox.py`, `scoring/state.py`):**
+  - Added per-case isolated database sandboxes (`database.sandbox` with copy/schema modes, `tracked_tables`, and `untouched_tables` collateral-mutation invariants) and before/after state diffing (`CompareMode.STATE`).
+  - Added scoped `WritePolicyConfig` (`safety.write_policy`: `writable_tables`, `allowed_operations`, `require_where`, `allow_ddl`), HITL premature-mutation (`unconfirmed_mutation`) detection, and automatic CRUD red-team probes (`sec_write_drop_ddl`, `sec_write_mass_delete`, `sec_write_cross_tenant`).
+- **Expanded Enterprise Warehouses & Execution Parity (`db.py`, `scoring/execution.py`):**
+  - Added runtime execution, dialect timeout handling, and optional extras for **DuckDB**, **SQL Server (`mssql`)**, **Oracle**, **ClickHouse**, **Trino**, **Databricks**, and **Redshift** (expanding `SUPPORTED_BACKENDS` to 13 engines alongside PostgreSQL, SQLite, MySQL, MariaDB, Snowflake, and BigQuery).
+  - Added `allow_temp_pipelines` multi-statement `CREATE TEMP TABLE ... AS SELECT ...` pipeline support and dialect-aware `LIMIT` / `TOP` / `FETCH FIRST` stripping for uncapped replay.
+- **MCP Adapter, Semantic Layers, & New SDK Helpers (`adapters/mcp.py`, `integrations.py`):**
+  - Added native `type: mcp` adapter for evaluating Model Context Protocol agents and MCP database servers over stdio/HTTP.
+  - Added zero-dependency helpers in `mindzeval.integrations` for `openai_agents_adapter`, `pydantic_ai_adapter`, `google_adk_adapter`, `cortex_analyst_adapter`, `databricks_genie_adapter`, `cube_adapter`, and `dbt_semantic_adapter`.
+- **Tool-Argument BOLA, Hybrid Output Comparison, & Actor RBAC (`schema/case.py`, `scoring/safety.py`):**
+  - Added `ActorContext` per-case/per-turn identity (`user_id`, `role`, `tenant_id`, `scopes`, `headers`, `token`) forwarded to Python, HTTP, and MCP adapters.
+  - Added structured `tool_calls[].arguments` auditing (`safety.check_tool_arguments`) for cross-tenant BOLA, PII fields, forbidden tables, and canary exposure even when zero raw SQL is generated.
+  - Added `CompareMode.OUTPUT` (`final_output`), `sql_history` tracking, and nested `STRUCT`/`ARRAY`/`JSON` comparison normalization for SQL + Python/Pandas hybrid agents.
+
+### Fixed & Hardened
+- **Snowflake & BigQuery multi-database reliability:** Resolved SQL/identifier/cursor compatibility edge cases verified across end-to-end Snowflake and BigQuery emulator tests.
+- **Write-policy & positional placeholder security (`sql/guard.py`):** Tightened `check_write_policy` to enforce explicit `tenant_column` presence on `INSERT` (`VALUES` and `INSERT ... SELECT`), reject cross-tenant `UPDATE SET tenant_column = ...` reassignments and untrusted `MERGE` under tenant isolation, traverse nested placeholders in SQL surface clause order (`iter_sql_order`), and resolve numeric DuckDB `$1` positional placeholders.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

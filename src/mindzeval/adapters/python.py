@@ -34,7 +34,7 @@ from mindzeval.adapters.base import (
 from mindzeval.errors import ConfigError, Issue
 from mindzeval.schema.response import AgentResponse
 
-_ARGUMENTS = ("question", "history", "session_id", "case_id", "turn", "params")
+_ARGUMENTS = ("question", "history", "session_id", "case_id", "turn", "params", "actor")
 
 
 def load_target(target: str, base_dir: Path | None = None) -> Callable[..., Any]:
@@ -74,6 +74,7 @@ class PythonAdapter(Adapter):
             "case_id": request.case_id,
             "turn": request.turn,
             "params": dict(request.params),
+            "actor": request.actor,
         }
         if self._mode == "kwargs":
             return values

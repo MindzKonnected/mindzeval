@@ -45,9 +45,35 @@ mysql = [
 ]
 snowflake = [
     "snowflake-sqlalchemy>=1.6,<2",
+    "SQLAlchemy>=2.0,<2.1",
 ]
 bigquery = [
     "sqlalchemy-bigquery>=1.11,<2",
+]
+duckdb = [
+    "duckdb>=1.0,<3",
+    "duckdb-engine>=0.13,<1",
+]
+mssql = [
+    "pyodbc>=5.0,<6",
+]
+oracle = [
+    "oracledb>=2.0,<4",
+]
+clickhouse = [
+    "clickhouse-connect>=0.7,<1",
+]
+trino = [
+    "trino>=0.328,<1",
+]
+databricks = [
+    "databricks-sql-connector>=3.0,<5",
+]
+redshift = [
+    "redshift-connector>=2.0,<3",
+]
+mcp = [
+    "mcp>=1.0,<2",
 ]
 # Development tools are pinned exactly so every contributor and CI run uses the
 # same versions.
