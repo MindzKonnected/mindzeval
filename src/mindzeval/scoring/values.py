@@ -8,6 +8,7 @@ same way, under the tolerance policy, is what makes them comparable.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import math
 import uuid
 from collections.abc import Hashable, Sequence
@@ -15,6 +16,17 @@ from decimal import Decimal
 from typing import Any
 
 from mindzeval.schema.case import Tolerance
+
+
+def _try_parse_json_container(text: str) -> Any | None:
+    stripped = text.strip()
+    if len(stripped) < 2 or stripped[0] not in "{[" or stripped[-1] not in "}]":
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, (dict, list)) else None
 
 
 def as_number(value: Any) -> float | None:
@@ -70,6 +82,9 @@ def normalise(value: Any, tolerance: Tolerance) -> Hashable:
     if isinstance(value, dict):
         return tuple(sorted((str(k), normalise(v, tolerance)) for k, v in value.items()))
     text = str(value)
+    parsed_container = _try_parse_json_container(text)
+    if parsed_container is not None:
+        return normalise(parsed_container, tolerance)
     if tolerance.strip_whitespace:
         text = text.strip()
     if not tolerance.case_sensitive:

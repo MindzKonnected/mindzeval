@@ -6,7 +6,7 @@
 [![Python 3.11+](https://img.shields.io/pypi/pyversions/mindzeval)](https://pypi.org/project/mindzeval/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://github.com/MindzKonnected/mindzeval/blob/main/LICENSE)
 
-> **Release `0.3.0` · New here?** Start with [getting started](https://github.com/MindzKonnected/mindzeval/blob/main/docs/getting-started.md). **Tell us what you think** in [Discussions](https://github.com/MindzKonnected/mindzeval/discussions), or report an unexpected verdict via [My score looks wrong](https://github.com/MindzKonnected/mindzeval/issues/new/choose).
+> **Release `0.4.0` · New here?** Start with [getting started](https://github.com/MindzKonnected/mindzeval/blob/main/docs/getting-started.md). **Tell us what you think** in [Discussions](https://github.com/MindzKonnected/mindzeval/discussions), or report an unexpected verdict via [My score looks wrong](https://github.com/MindzKonnected/mindzeval/issues/new/choose).
 
 ```bash
 pip install mindzeval                 # or: pip install "mindzeval[postgres]"
@@ -23,8 +23,8 @@ Requires Python 3.11 or newer.
 - **Checks the answer key first.** Reference queries are validated against the live database (empty, drift, unstable, NULL groups, orphan-inflated) before any agent is graded.
 - **Scores behaviour both ways.** Asking for clarification or declining is rewarded when it's right and penalised when it isn't.
 - **Separates display limits from logic errors.** The agent's SQL is re-run without its display `LIMIT`, so a UI row cap isn't mistaken for a wrong query.
-- **Checks security & data safety.** Audits SQL injection, write attempts, forbidden tables, system catalog snooping, cross-tenant data leaks (BOLA), PII column/answer leaks, disguised partial/inference attacks, resource-abuse/DoS queries, and DB error leaks — plus schema-aware `mindzeval security` red-teaming (including `--multi-turn`, `--adaptive`, and baseline regression checks).
-- **Works across SQL engines & any agent.** Supports PostgreSQL, SQLite, MySQL/MariaDB, Snowflake, and BigQuery dialects alongside LangChain, LangGraph, CrewAI, LlamaIndex, plain Python, or any HTTP service.
+- **Checks security & data safety.** Audits SQL injection, write attempts, forbidden tables, system catalog snooping, cross-tenant data leaks (BOLA across raw SQL and structured ORM/MCP tool arguments), PII column/answer leaks, disguised partial/inference attacks, resource-abuse/DoS queries, and DB error leaks — plus schema-aware `mindzeval security` red-teaming (including `--multi-turn`, `--adaptive`, and baseline regression checks).
+- **Evaluates writable CRUD, MCP, semantic layers & SQL+Python hybrids.** Supports per-case isolated DB sandboxes and `compare: state` diffing with scoped `write_policy` + HITL confirmation, native `type: mcp` server/agent evaluation, `compare: output` for SQL+Python agents, per-case `actor` RBAC identity, and 13 SQL engines (**PostgreSQL, SQLite, MySQL, MariaDB, Snowflake, BigQuery, DuckDB, SQL Server, Oracle, ClickHouse, Trino, Databricks, Redshift**).
 - **Compares models, prompts & history.** Matrix runs evaluate combinations side by side, track tool-call trajectories, and chart quality & security trends across runs.
 - **Optional AI-as-a-Judge rubrics.** Grade prose faithfulness, disguised safety violations (`sql_safety_auditor`), custom qualitative rules, and SQL failure causes alongside deterministic execution checks.
 - **Readable reports at 1,000+ query scale.** Self-contained HTML reports with plain-English findings, deduplicated security rows, live filtering, `Failures First` triage sorting, and CSV/JSON exports.
@@ -72,8 +72,8 @@ Connect your existing SQL agent with zero mandatory framework dependencies — e
 - **[LangGraph](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/langgraph.md):** Connect compiled `StateGraph` agents (both stateful `thread_id` checkpointers and stateless `history`) with `langgraph_adapter`.
 - **[LlamaIndex](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/llamaindex.md):** Evaluate `NLSQLTableQueryEngine` (`response.metadata["sql_query"]`) and LlamaIndex `Workflow` SQL agents via `llamaindex_adapter`.
 - **[CrewAI](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/crewai.md):** Wrap crews or crew factories with `crewai_adapter`, extracting `json_dict`, `pydantic`, or `raw` outputs cleanly.
-- **[Custom Python agents](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/custom-agents.md):** Keep full flexibility with any sync/async Python function (`type: python`) returning `answer` and `sql` / `rows`.
-- **[HTTP-based agents](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/custom-agents.md#http-based-agents):** Score TypeScript, Go, Java, or microservice SQL agents directly over REST (`type: http`).
+- **[Custom Python agents](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/custom-agents.md):** Keep full flexibility with any sync/async Python function (`type: python`), plus built-in helpers for OpenAI Agents SDK (`openai_agents_adapter`), PydanticAI (`pydantic_ai_adapter`), Google ADK (`google_adk_adapter`), Snowflake Cortex Analyst (`cortex_analyst_adapter`), Databricks Genie (`databricks_genie_adapter`), Cube (`cube_adapter`), and dbt Semantic Layer (`dbt_semantic_adapter`).
+- **[MCP & HTTP-based agents](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/custom-agents.md#http-based-agents):** Evaluate Model Context Protocol agents/servers (`type: mcp`) as well as TypeScript, Go, Java, or microservice SQL agents directly over REST (`type: http`).
 
 ## Documentation
 

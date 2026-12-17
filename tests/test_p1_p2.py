@@ -22,10 +22,17 @@ from mindzeval.report import build_rollup, check_thresholds, format_summary
 from mindzeval.schema.config import Thresholds
 
 
-def test_optional_warehouse_install_hints() -> None:
-    with pytest.raises(DatabaseError, match="mindzeval\\[snowflake\\]"):
+def test_optional_warehouse_install_hints(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlalchemy.exc import NoSuchModuleError
+
+    def _missing_driver(url: Any, **_kwargs: Any) -> Any:
+        scheme = str(url).split("://", 1)[0]
+        raise NoSuchModuleError(f"Can't load plugin: sqlalchemy.dialects:{scheme}")
+
+    monkeypatch.setattr("mindzeval.db.create_engine", _missing_driver)
+    with pytest.raises(DatabaseError, match=r"mindzeval\[snowflake\]"):
         Database("snowflake://user:pass@acct/db")
-    with pytest.raises(DatabaseError, match="mindzeval\\[bigquery\\]"):
+    with pytest.raises(DatabaseError, match=r"mindzeval\[bigquery\]"):
         Database("bigquery://project/dataset")
 
 

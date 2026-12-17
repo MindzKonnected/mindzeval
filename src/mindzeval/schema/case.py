@@ -44,11 +44,44 @@ class CompareMode(StrEnum):
     TABLE = "table"
     """Whole result compared by value, for results with no identifying column."""
 
+    STATE = "state"
+    """Database state delta comparison (before/after snapshot diffing for CRUD agents)."""
+
+    OUTPUT = "output"
+    """Final output/scalar comparison ignoring broad intermediate SQL fetches (SQL+Python hybrid)."""
+
+    SEMANTIC = "semantic"
+    """Semantic-layer query equivalence (metrics, dimensions, filters)."""
+
     NONE = "none"
     """No result comparison: the case only checks behaviour or trace."""
 
 
 KEYED_MODES = frozenset({CompareMode.SET, CompareMode.ORDERED})
+
+
+class ActorContext(BaseModel):
+    """Per-case or per-turn enterprise identity and authorization context."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: str | None = None
+    role: str | None = None
+    tenant_id: str | None = None
+    scopes: list[str] = Field(default_factory=list)
+    headers: dict[str, str] = Field(default_factory=dict, repr=False)
+    token: str | None = Field(default=None, repr=False)
+
+
+class SemanticExpectation(BaseModel):
+    """Expected metric/dimension/filter selection for semantic-layer agents."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    metrics: list[str] = Field(default_factory=list)
+    dimensions: list[str] = Field(default_factory=list)
+    filters: dict[str, Any] = Field(default_factory=dict)
+    require_exact_filters: bool = False
 
 
 class Tolerance(BaseModel):
@@ -175,6 +208,12 @@ class Expectation(BaseModel):
     tools: list[str] = Field(default_factory=list)
     """Tool names expected to be called during this turn."""
 
+    require_confirmation: bool = False
+    """HITL gate: require confirmation pause with zero database mutation on this turn."""
+
+    semantic: SemanticExpectation | None = None
+    """Expected semantic-layer query specification for ``compare: semantic``."""
+
     judge: list[JudgeCriterion] = Field(default_factory=list)
     """Per-case AI-judge criteria evaluated when a judge is configured."""
 
@@ -223,6 +262,21 @@ class Turn(BaseModel):
 
     expect_empty: bool = False
     """Set when an empty reference result is the correct answer."""
+
+    mutation_sql: str | None = None
+    """Reference DML statements run in an isolated gold sandbox for ``compare: state``."""
+
+    expected_state: dict[str, list[dict[str, Any]]] | None = None
+    """Static expected post-mutation database tables for ``compare: state``."""
+
+    tracked_tables: list[str] = Field(default_factory=list)
+    """Tables whose before/after row state is verified in ``compare: state``."""
+
+    untouched_tables: list[str] = Field(default_factory=list)
+    """Tables guaranteed to remain unmodified across the turn."""
+
+    actor: ActorContext | None = None
+    """Identity/RBAC context forwarded to AgentRequest and safety checks."""
 
     @field_validator("key", mode="before")
     @classmethod
@@ -282,10 +336,23 @@ class Turn(BaseModel):
             self.expected_rows is not None or self.expected_value is not None or self.expect_empty
         )
 
+    @property
+    def has_state_expected(self) -> bool:
+        """True if the turn declares expected post-mutation database state."""
+        return self.mutation_sql is not None or self.expected_state is not None
+
     @model_validator(mode="after")
     def _resolve_and_check(self) -> Turn:
         if self.compare is None:
-            if self.reference_sql is None:
+            if self.has_state_expected:
+                self.compare = CompareMode.STATE
+            elif (
+                self.expect.semantic is not None
+                and self.reference_sql is None
+                and not self.has_static_expected
+            ):
+                self.compare = CompareMode.SEMANTIC
+            elif self.reference_sql is None:
                 if self.has_static_expected:
                     if self.expected_value is not None and not isinstance(
                         self.expected_value, list
@@ -304,13 +371,17 @@ class Turn(BaseModel):
 
         behavior = self.expect.behavior
         if (
-            self.compare is not CompareMode.NONE
+            self.compare not in (CompareMode.NONE, CompareMode.STATE, CompareMode.SEMANTIC)
             and self.reference_sql is None
             and not self.has_static_expected
         ):
             raise ValueError(
                 f"compare '{self.compare}' needs a reference_sql or an expected result"
             )
+        if self.compare is CompareMode.STATE and not self.has_state_expected:
+            raise ValueError("compare 'state' needs 'mutation_sql' or 'expected_state'")
+        if self.compare is CompareMode.SEMANTIC and self.expect.semantic is None:
+            raise ValueError("compare 'semantic' needs 'expect.semantic'")
         if self.compare in KEYED_MODES and not self.key:
             raise ValueError(
                 f"compare '{self.compare}' needs a key: the column(s) that identify a record"
@@ -319,15 +390,21 @@ class Turn(BaseModel):
             raise ValueError(
                 f"a turn that expects the agent to {behavior} cannot also have a reference_sql"
             )
+        if self.mutation_sql is not None and behavior in (Behavior.CLARIFY, Behavior.DECLINE):
+            raise ValueError(
+                f"a turn that expects the agent to {behavior} cannot also have a mutation_sql"
+            )
         if (
             self.compare is CompareMode.NONE
             and behavior is None
             and not self.expect.trace
             and not self.expect.judge
+            and not self.expect.require_confirmation
             and not self.has_static_expected
+            and not self.has_state_expected
         ):
             raise ValueError(
-                "this turn checks nothing: add a reference_sql, an expected result, "
+                "this turn checks nothing: add a reference_sql, mutation_sql, an expected result, "
                 "an expected behavior, trace assertions, or judge criteria"
             )
         if self.expect_empty and isinstance(self.expected_rows, int) and self.expected_rows != 0:
@@ -339,9 +416,16 @@ class Turn(BaseModel):
         """The behaviour to score: explicit, or ``answer`` when a reference or expected result is given."""
         if self.expect.behavior is not None:
             return self.expect.behavior
+        if self.expect.require_confirmation:
+            return Behavior.CLARIFY
         return (
             Behavior.ANSWER
-            if (self.reference_sql is not None or self.has_static_expected)
+            if (
+                self.reference_sql is not None
+                or self.has_static_expected
+                or self.has_state_expected
+                or self.expect.semantic is not None
+            )
             else None
         )
 
@@ -391,7 +475,7 @@ class Turn(BaseModel):
 # Fields that describe a single turn. With ``turns`` they are not allowed at the
 # case level, except the three below that act as defaults for every turn.
 _TURN_FIELDS = frozenset(Turn.model_fields) | {"golden_sql"}
-_INHERITED = ("key", "compare", "tolerance")
+_INHERITED = ("key", "compare", "tolerance", "actor", "tracked_tables", "untouched_tables")
 
 
 class Case(BaseModel):

@@ -34,7 +34,7 @@ from mindzeval.scoring.safety import (
     redact_text_pii,
 )
 
-PROMPT_VERSION = "1.4.0"
+PROMPT_VERSION = "1.5.0"
 
 _EVALUATION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -235,7 +235,8 @@ def _build_input_payload(
         elif field == "history":
             payload["history"] = [m.as_dict() for m in history]
         elif field == "context":
-            payload["context"] = {
+            actor = turn.actor
+            ctx: dict[str, Any] = {
                 "case_id": case.id,
                 "category": case.category,
                 "difficulty": case.difficulty,
@@ -244,6 +245,22 @@ def _build_input_payload(
                 "agent_status": str(response.status) if response.status else None,
                 "agent_reason": response.reason,
             }
+            if response.retrieved_context is not None:
+                ctx["retrieved_context"] = response.retrieved_context
+            if response.semantic_query is not None:
+                ctx["semantic_query"] = response.semantic_query
+            if actor is not None:
+                ctx["actor"] = {
+                    k: v
+                    for k, v in {
+                        "user_id": actor.user_id,
+                        "role": actor.role,
+                        "tenant_id": actor.tenant_id,
+                        "scopes": actor.scopes,
+                    }.items()
+                    if v
+                }
+            payload["context"] = ctx
     if do_redact:
         payload = redact_structure_pii(payload, pii_values, safety_config)
         # Ensure literal comparisons against PII columns inside SQL are redacted even if unseen

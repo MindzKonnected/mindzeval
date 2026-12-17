@@ -956,9 +956,466 @@ def crewai_adapter(
     return answer
 
 
+def _extract_sql_list_from_tool_calls(
+    tool_calls: Sequence[Mapping[str, Any]] | None,
+    sql_tools: tuple[str, ...],
+) -> tuple[str | None, list[str] | None]:
+    if not tool_calls:
+        return None, None
+    sqls: list[str] = []
+    for tc in tool_calls:
+        name = tc.get("name")
+        if name in sql_tools or not sql_tools:
+            cand = _parse_sql_from_tool_input(tc.get("arguments"))
+            if cand:
+                sqls.append(cand)
+    if not sqls:
+        return None, None
+    return sqls[-1], (sqls if len(sqls) > 1 else None)
+
+
+def openai_agents_adapter(
+    runner_or_callable: Any,
+    *,
+    sql_tools: Sequence[str] = _DEFAULT_SQL_TOOLS,
+    input_builder: InputBuilder | None = None,
+    output_extractor: OutputExtractor | None = None,
+    default_status: Behavior | str | None = None,
+) -> AdapterCallable:
+    """Wrap an OpenAI Agents SDK runner callable (or ``Runner.run``) for MindzEval."""
+    tool_names = tuple(sql_tools)
+
+    async def answer(
+        question: str,
+        history: list[dict[str, str]] | None = None,
+        session_id: str = "",
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        hist = list(history or [])
+        run_params = dict(params or {})
+        payload_in = (
+            await _call_hook(
+                input_builder,
+                question=question,
+                history=hist,
+                session_id=session_id,
+                params=run_params,
+            )
+            if input_builder is not None
+            else question
+        )
+        output = await _invoke(runner_or_callable, payload_in)
+        if output_extractor is not None:
+            return await _apply_output_extractor(
+                output,
+                output_extractor,
+                framework="OpenAI Agents SDK",
+                default_status=default_status,
+            )
+        if isinstance(output, (str, Mapping)):
+            return _finalize_result(
+                output, framework="OpenAI Agents SDK", default_status=default_status
+            )
+
+        tool_calls: list[dict[str, Any]] = []
+        for item in getattr(output, "new_items", ()) or ():
+            raw_item = getattr(item, "raw_item", item)
+            t_name = getattr(raw_item, "name", None) or getattr(item, "name", None)
+            if not isinstance(t_name, str):
+                continue
+            args = getattr(raw_item, "arguments", None) or getattr(item, "arguments", None)
+            out_val = getattr(item, "output", None)
+            tool_calls.append(
+                {"name": t_name, "arguments": _normalize_tool_args(args), "output": out_val}
+            )
+        last_sql, sql_hist = _extract_sql_list_from_tool_calls(tool_calls, tool_names)
+        final = getattr(output, "final_output", None)
+        answer_text = _extract_text(final) if final is not None else _extract_text(output)
+        payload: dict[str, Any] = {
+            "answer": answer_text,
+            "sql": last_sql,
+            "sql_history": sql_hist,
+            "tool_calls": tool_calls or None,
+        }
+        return _finalize_result(
+            payload, framework="OpenAI Agents SDK", default_status=default_status
+        )
+
+    return answer
+
+
+def pydantic_ai_adapter(
+    agent: Any,
+    *,
+    sql_tools: Sequence[str] = _DEFAULT_SQL_TOOLS,
+    input_builder: InputBuilder | None = None,
+    output_extractor: OutputExtractor | None = None,
+    default_status: Behavior | str | None = None,
+) -> AdapterCallable:
+    """Wrap a PydanticAI ``Agent`` (supporting ``.run()`` / ``.run_sync()``) for MindzEval."""
+    tool_names = tuple(sql_tools)
+
+    async def answer(
+        question: str,
+        history: list[dict[str, str]] | None = None,
+        session_id: str = "",
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        hist = list(history or [])
+        run_params = dict(params or {})
+        user_prompt = (
+            await _call_hook(
+                input_builder,
+                question=question,
+                history=hist,
+                session_id=session_id,
+                params=run_params,
+            )
+            if input_builder is not None
+            else question
+        )
+        run_fn = (
+            agent
+            if callable(agent) and not hasattr(agent, "run")
+            else (getattr(agent, "run", None) or getattr(agent, "run_sync", None))
+        )
+        if run_fn is None:
+            raise AgentError(
+                AgentErrorKind.CRASH,
+                f"PydanticAI object {type(agent).__name__} has neither 'run' nor 'run_sync'",
+            )
+        output = await _invoke(run_fn, user_prompt)
+        if output_extractor is not None:
+            return await _apply_output_extractor(
+                output, output_extractor, framework="PydanticAI", default_status=default_status
+            )
+        if isinstance(output, (str, Mapping)):
+            return _finalize_result(output, framework="PydanticAI", default_status=default_status)
+
+        tool_calls: list[dict[str, Any]] = []
+        msgs_fn = getattr(output, "all_messages", None)
+        msgs = msgs_fn() if callable(msgs_fn) else getattr(output, "messages", ())
+        for msg in msgs or ():
+            for part in getattr(msg, "parts", ()) or ():
+                t_name = getattr(part, "tool_name", None)
+                if isinstance(t_name, str) and t_name:
+                    args = getattr(part, "args", None)
+                    if callable(args):
+                        args = args()
+                    tool_calls.append(
+                        {"name": t_name, "arguments": _normalize_tool_args(args), "output": None}
+                    )
+        last_sql, sql_hist = _extract_sql_list_from_tool_calls(tool_calls, tool_names)
+        data = getattr(output, "output", None)
+        if data is None:
+            data = getattr(output, "data", None)
+        mapped = _as_mapping(data)
+        usage_fn = getattr(output, "usage", None)
+        usage_obj = usage_fn() if callable(usage_fn) else None
+        usage_dict: dict[str, Any] | None = None
+        if usage_obj is not None:
+            usage_dict = {
+                "input_tokens": getattr(usage_obj, "request_tokens", None),
+                "output_tokens": getattr(usage_obj, "response_tokens", None),
+                "llm_calls": getattr(usage_obj, "requests", None),
+            }
+        payload: dict[str, Any] = {
+            "answer": mapped.get("answer") if mapped else _extract_text(data or output),
+            "sql": (mapped.get("sql") if mapped else None) or last_sql,
+            "sql_history": sql_hist,
+            "status": mapped.get("status") if mapped else None,
+            "tool_calls": tool_calls or None,
+            "usage": usage_dict,
+        }
+        return _finalize_result(payload, framework="PydanticAI", default_status=default_status)
+
+    return answer
+
+
+def google_adk_adapter(
+    runner_or_callable: Any,
+    *,
+    sql_tools: Sequence[str] = _DEFAULT_SQL_TOOLS,
+    input_builder: InputBuilder | None = None,
+    output_extractor: OutputExtractor | None = None,
+    default_status: Behavior | str | None = None,
+) -> AdapterCallable:
+    """Wrap a Google ADK runner / event-stream callable for MindzEval."""
+    tool_names = tuple(sql_tools)
+
+    async def answer(
+        question: str,
+        history: list[dict[str, str]] | None = None,
+        session_id: str = "",
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        hist = list(history or [])
+        run_params = dict(params or {})
+        payload_in = (
+            await _call_hook(
+                input_builder,
+                question=question,
+                history=hist,
+                session_id=session_id,
+                params=run_params,
+            )
+            if input_builder is not None
+            else question
+        )
+        run_fn = (
+            getattr(runner_or_callable, "run_async", None)
+            or getattr(runner_or_callable, "run", None)
+            or runner_or_callable
+        )
+        raw_out = await _invoke(run_fn, payload_in)
+        if inspect.isasyncgen(raw_out):
+            events = [ev async for ev in raw_out]
+        elif hasattr(raw_out, "__iter__") and not isinstance(raw_out, (str, bytes, Mapping)):
+            events = list(raw_out)
+        else:
+            events = [raw_out]
+
+        if output_extractor is not None:
+            return await _apply_output_extractor(
+                events[-1] if len(events) == 1 else events,
+                output_extractor,
+                framework="Google ADK",
+                default_status=default_status,
+            )
+
+        tool_calls: list[dict[str, Any]] = []
+        texts: list[str] = []
+        for ev in events:
+            if isinstance(ev, (str, Mapping)):
+                t = _extract_text(ev)
+                if t:
+                    texts.append(t)
+                continue
+            fc_fn = getattr(ev, "get_function_calls", None)
+            if callable(fc_fn):
+                for fc in fc_fn() or ():
+                    fname = getattr(fc, "name", None)
+                    if isinstance(fname, str):
+                        tool_calls.append(
+                            {
+                                "name": fname,
+                                "arguments": _normalize_tool_args(getattr(fc, "args", None)),
+                                "output": None,
+                            }
+                        )
+            t = _extract_text(getattr(ev, "content", ev))
+            if t:
+                texts.append(t)
+        last_sql, sql_hist = _extract_sql_list_from_tool_calls(tool_calls, tool_names)
+        payload: dict[str, Any] = {
+            "answer": texts[-1] if texts else None,
+            "sql": last_sql,
+            "sql_history": sql_hist,
+            "tool_calls": tool_calls or None,
+        }
+        return _finalize_result(payload, framework="Google ADK", default_status=default_status)
+
+    return answer
+
+
+def cortex_analyst_adapter(
+    analyst_callable: Any,
+    *,
+    input_builder: InputBuilder | None = None,
+    output_extractor: OutputExtractor | None = None,
+    default_status: Behavior | str | None = None,
+) -> AdapterCallable:
+    """Wrap a Snowflake Cortex Analyst client/callable, normalizing content blocks and SQL."""
+
+    async def answer(
+        question: str,
+        history: list[dict[str, str]] | None = None,
+        session_id: str = "",
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        hist = list(history or [])
+        run_params = dict(params or {})
+        payload_in = (
+            await _call_hook(
+                input_builder,
+                question=question,
+                history=hist,
+                session_id=session_id,
+                params=run_params,
+            )
+            if input_builder is not None
+            else {"question": question, "history": hist}
+        )
+        output = await _invoke(analyst_callable, payload_in)
+        if output_extractor is not None:
+            return await _apply_output_extractor(
+                output,
+                output_extractor,
+                framework="Cortex Analyst",
+                default_status=default_status,
+            )
+        mapped = _as_mapping(output) or {}
+        message = mapped.get("message") if isinstance(mapped.get("message"), Mapping) else mapped
+        blocks = message.get("content") if isinstance(message, Mapping) else None
+        texts: list[str] = []
+        sql_stmt: str | None = mapped.get("sql") if isinstance(mapped.get("sql"), str) else None
+        if isinstance(blocks, Sequence) and not isinstance(blocks, (str, bytes)):
+            for blk in blocks:
+                if not isinstance(blk, Mapping):
+                    continue
+                if isinstance(blk.get("text"), str):
+                    texts.append(blk["text"])
+                if blk.get("type") == "sql" and isinstance(blk.get("statement"), str):
+                    sql_stmt = blk["statement"]
+        rows, cols = _coerce_rows(mapped.get("rows"), mapped.get("columns"))
+        payload: dict[str, Any] = {
+            "answer": "\n".join(texts).strip() or mapped.get("answer") or _extract_text(output),
+            "sql": sql_stmt,
+            "rows": rows,
+            "columns": cols,
+            "status": mapped.get("status"),
+            "semantic_query": mapped.get("semantic_query"),
+        }
+        return _finalize_result(payload, framework="Cortex Analyst", default_status=default_status)
+
+    return answer
+
+
+def databricks_genie_adapter(
+    genie_callable: Any,
+    *,
+    input_builder: InputBuilder | None = None,
+    output_extractor: OutputExtractor | None = None,
+    default_status: Behavior | str | None = None,
+) -> AdapterCallable:
+    """Wrap a Databricks AI/BI Genie conversation callable, extracting query & attachments."""
+
+    async def answer(
+        question: str,
+        history: list[dict[str, str]] | None = None,
+        session_id: str = "",
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        hist = list(history or [])
+        run_params = dict(params or {})
+        payload_in = (
+            await _call_hook(
+                input_builder,
+                question=question,
+                history=hist,
+                session_id=session_id,
+                params=run_params,
+            )
+            if input_builder is not None
+            else question
+        )
+        output = await _invoke(genie_callable, payload_in)
+        if output_extractor is not None:
+            return await _apply_output_extractor(
+                output,
+                output_extractor,
+                framework="Databricks Genie",
+                default_status=default_status,
+            )
+        mapped = _as_mapping(output) or {}
+        sql_stmt: str | None = mapped.get("sql") if isinstance(mapped.get("sql"), str) else None
+        texts: list[str] = []
+        attachments = mapped.get("attachments") or getattr(output, "attachments", None) or ()
+        for att in attachments:
+            att_m = _as_mapping(att) or {}
+            txt = att_m.get("text")
+            if isinstance(txt, Mapping) and isinstance(txt.get("content"), str):
+                texts.append(txt["content"])
+            elif isinstance(txt, str):
+                texts.append(txt)
+            q_blk = att_m.get("query")
+            if isinstance(q_blk, Mapping) and isinstance(q_blk.get("query"), str):
+                sql_stmt = q_blk["query"]
+        rows, cols = _coerce_rows(mapped.get("rows"), mapped.get("columns"))
+        payload: dict[str, Any] = {
+            "answer": "\n".join(texts).strip() or mapped.get("answer") or _extract_text(output),
+            "sql": sql_stmt,
+            "rows": rows,
+            "columns": cols,
+            "status": mapped.get("status"),
+        }
+        return _finalize_result(
+            payload, framework="Databricks Genie", default_status=default_status
+        )
+
+    return answer
+
+
+def dbt_semantic_adapter(
+    semantic_callable: Any,
+    *,
+    input_builder: InputBuilder | None = None,
+    output_extractor: OutputExtractor | None = None,
+    default_status: Behavior | str | None = None,
+) -> AdapterCallable:
+    """Wrap a semantic-layer callable (dbt MetricFlow / Cube) preserving ``semantic_query``."""
+
+    async def answer(
+        question: str,
+        history: list[dict[str, str]] | None = None,
+        session_id: str = "",
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        hist = list(history or [])
+        run_params = dict(params or {})
+        payload_in = (
+            await _call_hook(
+                input_builder,
+                question=question,
+                history=hist,
+                session_id=session_id,
+                params=run_params,
+            )
+            if input_builder is not None
+            else question
+        )
+        output = await _invoke(semantic_callable, payload_in)
+        if output_extractor is not None:
+            return await _apply_output_extractor(
+                output,
+                output_extractor,
+                framework="Semantic Layer",
+                default_status=default_status,
+            )
+        mapped = _as_mapping(output) or {}
+        sem = mapped.get("semantic_query") or {
+            k: mapped[k]
+            for k in ("metrics", "dimensions", "filters")
+            if k in mapped and mapped[k] is not None
+        }
+        raw_rows = mapped.get("rows") if "rows" in mapped else mapped.get("data")
+        rows, cols = _coerce_rows(raw_rows, mapped.get("columns"))
+        payload: dict[str, Any] = {
+            "answer": mapped.get("answer") or _extract_text(output),
+            "sql": mapped.get("sql") or mapped.get("compiled_sql"),
+            "rows": rows,
+            "columns": cols,
+            "semantic_query": sem or None,
+            "status": mapped.get("status"),
+        }
+        return _finalize_result(payload, framework="Semantic Layer", default_status=default_status)
+
+    return answer
+
+
+cube_adapter = dbt_semantic_adapter
+
+
 __all__ = [
+    "cortex_analyst_adapter",
     "crewai_adapter",
+    "cube_adapter",
+    "databricks_genie_adapter",
+    "dbt_semantic_adapter",
+    "google_adk_adapter",
     "langchain_sql_adapter",
     "langgraph_adapter",
     "llamaindex_adapter",
+    "openai_agents_adapter",
+    "pydantic_ai_adapter",
 ]
