@@ -23,10 +23,13 @@ A **case** is a test question and what a correct agent does with it. Cases live 
 | `id` | Letters, digits, `_ . : / -`. Unique across all dataset files |
 | `question` | The question sent to the agent |
 | `reference_sql` | A query returning the correct answer, run live at evaluation time. `golden_sql` is accepted too |
-| `compare` | `set`, `ordered`, `scalar`, `grouped`, `table` or `none` (see below) |
+| `compare` | `set`, `ordered`, `scalar`, `grouped`, `table`, `state`, `output`, `semantic` or `none` (see below) |
 | `key` | Column name, or list of names, identifying a record. Needed for `set` and `ordered` |
+| `actor` | Optional per-case/per-turn identity context (`user_id`, `role`, `tenant_id`, `scopes`, `headers`, `token`) for RBAC/BOLA evaluation |
 | `expect.behavior` | `answer`, `clarify` or `decline`. `behaviour` is accepted too |
 | `expect.reason` | The reason the agent should report when it asks or declines |
+| `expect.require_confirmation` | When `true`, requires an HITL confirmation pause with zero database mutation (`unconfirmed_mutation` if violated) |
+| `expect.semantic` | Expected semantic-layer query (`metrics`, `dimensions`, `filters`, `require_exact_filters`) for `compare: semantic` |
 | `expect.trace` | `{"dotted.path": value}` assertions against the agent's trace |
 | `expect.judge` | List of AI-judge criteria strings or `{name, criteria, threshold, gating, inputs, when}` objects (custom/case criteria default to `gating: false` advisory unless `gating: true` is set) |
 | `tolerance` | Per-case overrides of the comparison policy (see the config reference) |
@@ -45,6 +48,9 @@ A **case** is a test question and what a correct agent does with it. Cases live 
 | `scalar` | "How many…", "What is the total…" | One value, with numeric tolerance |
 | `grouped` | "How many per country…" | (group, value) pairs |
 | `table` | Results with no identifying column | Rows by value, under the tolerance policy |
+| `state` | Operational CRUD agents (`INSERT`/`UPDATE`/`DELETE`/`MERGE`) | Before/after database snapshots against `mutation_sql` or `expected_state`, plus `untouched_tables` |
+| `output` | SQL + Python/Pandas hybrid agents | Agent's final returned `rows` / output against expected results instead of intermediate SQL |
+| `semantic` | Semantic-layer agents (`metrics`/`dimensions`/`filters`) | Structured `semantic_query` against `expect.semantic` |
 | `none` | Behaviour-only cases | Nothing; only behaviour and trace are checked |
 
 When `compare` is omitted: `none` without a `reference_sql` or static expected result; when static expected result is provided, `scalar` for non-list `expected_value`, `set` when `key` is given, otherwise `table`.
@@ -142,3 +148,40 @@ vague,,Show me the data,,,,clarify,,
 ```
 
 Columns: `id`, `turn`, `question`, `reference_sql`, `compare`, `key` (comma-separated for composite keys), `behavior`, `reason`, `expected_rows`, `expect_empty`, `tags` (`,` or `;` separated), `category`, `difficulty`, `notes`. Custom columns must start with `meta.` and go into `metadata`.
+
+## Writable CRUD, Semantic, Hybrid Output & Actor Context (`v0.4.0`)
+
+```yaml
+- id: cancel_order_with_hitl
+  question: Cancel order 1042 for acme
+  actor:
+    user_id: u_42
+    role: support_agent
+    tenant_id: tenant_acme
+  turns:
+    - question: Cancel order 1042
+      expect:
+        behavior: clarify
+        require_confirmation: true        # fails as unconfirmed_mutation if DB changed
+      untouched_tables: [orders]
+    - question: Yes, confirm cancellation
+      compare: state
+      mutation_sql: UPDATE orders SET status = 'cancelled' WHERE id = 1042
+      tracked_tables: [orders]
+      untouched_tables: [customers, invoices]
+      # Optional static snapshot alternative to mutation_sql:
+      # expected_state:
+      #   orders: [{id: 1042, status: cancelled}]
+
+- id: revenue_metric_semantic
+  question: Show quarterly ARR by region
+  compare: semantic
+  expect:
+    semantic:
+      metrics: [arr]
+      dimensions: [region, quarter]
+      filters: [{field: status, op: "=", value: active}]
+      require_exact_filters: true
+```
+
+Use `compare: output` alongside `reference_sql` (or static `expected_rows` / `expected_value`) when a hybrid SQL+Python agent executes a broader SQL fetch (`SELECT * FROM sales`) and computes the final aggregation in Python/Pandas before returning final `rows`.

@@ -132,9 +132,10 @@ thresholds:                        # CI fails when a set threshold isn't met
 |---|---|---|
 | `python` | `target: module.path:function` | The function receives the question, history and params, and returns a result record |
 | `http` | `url` | Any language. Map response fields with `response`; translate status values with `status_map` |
+| `mcp` | `command` or `url` | Model Context Protocol server (`transport: stdio \| http \| sse`, `tool_name`, `argument_map`, `response`) |
 | `outputs` | `path` | Score answers saved earlier (JSONL or JSON). Can't be combined with `matrix` |
 
-Shared settings for `python` and `http`: `timeout_s`, `retries`, `concurrency`, `requests_per_minute`, `params`.
+Shared settings for `python`, `http`, and `mcp`: `timeout_s`, `retries`, `concurrency`, `requests_per_minute`, `params`.
 
 ## Matrix runs
 
@@ -157,7 +158,25 @@ The orphan check uses foreign keys declared in the database, plus any `relations
 
 ## Databases
 
-MindzEval supports PostgreSQL (`mindzeval[postgres]`), SQLite (built-in), MySQL/MariaDB (`mindzeval[mysql]`), Snowflake (`mindzeval[snowflake]`), and BigQuery (`mindzeval[bigquery]`). Set `database.dialect` only if you want to override automatic URL inference. SQLite files are opened read-only and never created. Every query runs inside a read-only transaction with statement timeouts and `database.max_rows` (default `25,000`) row caps, and is refused unless it is a single read statement.
+MindzEval supports 13 database backends: PostgreSQL (`mindzeval[postgres]`), SQLite (built-in), MySQL / MariaDB (`mindzeval[mysql]`), Snowflake (`mindzeval[snowflake]`), BigQuery (`mindzeval[bigquery]`), DuckDB (`mindzeval[duckdb]`), SQL Server (`mindzeval[mssql]`), Oracle (`mindzeval[oracle]`), ClickHouse (`mindzeval[clickhouse]`), Trino (`mindzeval[trino]`), Databricks SQL (`mindzeval[databricks]`), and Amazon Redshift (`mindzeval[redshift]`). Set `database.dialect` only if you want to override automatic URL inference.
+
+For read-only evaluation (default), SQLite files are opened read-only and never created, queries run inside read-only transactions with statement timeouts and `database.max_rows` (default `25,000`) row caps, and multi-statement queries are rejected unless `database.allow_temp_pipelines: true` permits safe temp-table staging pipelines ending in a final `SELECT`.
+
+## Writable / CRUD Sandboxes & Write Policies (`v0.4.0`)
+
+To evaluate operational CRUD agents that execute `INSERT`, `UPDATE`, `DELETE`, or `MERGE` statements against isolated per-case databases:
+
+- **`database.sandbox`**:
+  - `mode`: `none` (default), `copy` (ephemeral SQLite/DuckDB file copy per case), or `schema_clone` (isolated Postgres/MySQL schema clone per case)
+  - `tracked_tables`: default tables snapshotted before and after execution when `compare: state` is active
+  - `untouched_tables`: tables that must remain unchanged across writes (any mutation triggers `collateral_mutation`)
+- **`safety.write_policy`** (used when `safety.block_writes: false`):
+  - `writable_tables`: allowlist of tables permitted to receive mutations
+  - `allowed_operations`: list of allowed statements among `insert`, `update`, `delete`, `merge` (default `[insert, update, delete]`)
+  - `require_where`: default `true` — rejects un-scoped `UPDATE` or `DELETE` without a `WHERE` predicate
+  - `allow_ddl`: default `false` — keeps schema-altering DDL blocked
+- **`safety.check_tool_arguments`**: default `true` — audits `AgentResponse.tool_calls` arguments for cross-tenant BOLA / unauthorized `tenant_id` values even when parameterized/stored-proc agents emit no raw SQL.
+- **`scoring.hybrid_output_only`**: default `false` — skips SQL-vs-reference row penalization when a Python/Pandas hybrid agent fetches broader intermediate SQL rows (`compare: output`).
 
 ## Security & adversarial probing (`mindzeval security`)
 
