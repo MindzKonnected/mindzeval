@@ -36,9 +36,10 @@ MindzEval injects whichever of `question`, `history`, `session_id`, `case_id`, `
 
 | Integration style | Config `agent.type` | Best for |
 |---|---|---|
-| Framework helper (`langgraph_adapter`, `langchain_sql_adapter`, `llamaindex_adapter`, `crewai_adapter`) | `python` | Standard LangGraph / LangChain / LlamaIndex / CrewAI apps with minimal glue |
+| Framework helper (`langgraph_adapter`, `langchain_sql_adapter`, `llamaindex_adapter`, `crewai_adapter`, `openai_agents_adapter`, `pydantic_ai_adapter`, `google_adk_adapter`, `cortex_analyst_adapter`, `databricks_genie_adapter`, `dbt_semantic_adapter`, `cube_adapter`) | `python` | Standard agent SDKs and semantic-layer APIs with minimal glue |
 | Generic Python function | `python` | Custom Python agents, bespoke state extraction, custom `usage` / `trace` logging |
 | HTTP endpoint | `http` | Agents deployed as microservices or written in TypeScript, Go, Java, etc. |
+| MCP server / agent (`pip install "mindzeval[mcp]"`) | `mcp` | Model Context Protocol servers over `stdio`, `http`, or `sse` |
 | Saved batch outputs | `outputs` | Offline `outputs.jsonl` exports from batch pipelines |
 
 ### HTTP-based agents

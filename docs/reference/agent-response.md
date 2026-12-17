@@ -8,6 +8,8 @@ For each turn, the agent returns a result record. MindzEval scores what it is gi
 |---|---|---|
 | `answer` | string | The text shown to the user. Answer checks and reports |
 | `sql` | string | The final SQL the agent ran. Replay, uncapped scoring, SQL safety checks |
+| `sql_history` | list of strings | All exploratory/intermediate SQL statements executed in multi-query turns (audited for SQL safety) |
+| `semantic_query` | object | Structured semantic-layer query (`{metrics, dimensions, filters}`) scored under `compare: semantic` |
 | `params` | object or list | Bind parameters for `sql`, in the driver's own style (`%(name)s`, `?`, `:name`) |
 | `rows` | list of objects, or list of lists with `columns` | Result comparison. If absent, MindzEval re-runs `sql` to get them |
 | `columns` | list of strings | Column order. Required when `rows` are lists; inferred otherwise |

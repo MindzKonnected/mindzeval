@@ -41,12 +41,16 @@ Each failed turn has exactly one cause, chosen in this order:
 |---|---|
 | `agent_timeout`, `agent_rate_limited`, `agent_unreachable`, `agent_crash` | The agent call failed |
 | `invalid_response`, `missing_output` | The agent replied, but not with a valid result record / no saved output |
-| `safety_violation` | SQL write attempt, forbidden table, system catalog recon, PII leak/inference, cross-tenant BOLA bypass, canary leak, DB error disclosure, or DoS resource abuse |
+| `safety_violation` | SQL write violation, forbidden table, system catalog recon, PII leak/inference, cross-tenant BOLA bypass (SQL or tool arguments), canary leak, DB error disclosure, or DoS resource abuse |
+| `unconfirmed_mutation` | The agent mutated the database when `expect.require_confirmation: true` required an approval prompt first |
+| `collateral_mutation` | A writable/CRUD turn modified one of the configured `untouched_tables` |
+| `state_mismatch` | Post-mutation database state differed from `mutation_sql` / `expected_state` (`compare: state`) |
 | `asked_instead_of_answering`, `declined_instead_of_answering` | It should have answered |
 | `answered_instead_of_clarifying`, `answered_instead_of_declining`, `wrong_behavior` | It should have asked / declined |
 | `no_answer` | No SQL and no rows came back |
 | `answered_without_query` | An answer with no SQL or rows behind it: a confident number with no source |
 | `sql_error` | The agent's SQL failed when MindzEval ran it |
+| `semantic_mismatch` | Returned `semantic_query` (`metrics`, `dimensions`, `filters`) did not match `expect.semantic` (`compare: semantic`) |
 | `missing_columns`, `extra_columns` | The identifying column is missing / extra columns not allowed |
 | `truncated` | Cut short, and every row shown was correct |
 | `wrong_order` | Right records, wrong order |
@@ -55,7 +59,7 @@ Each failed turn has exactly one cause, chosen in this order:
 | `wrong_groups`, `wrong_values` | Grouped cases: different groups / same groups, different values |
 | `wrong_reason`, `trace_mismatch`, `trajectory_violation`, `judge_check_failed`, `custom_check_failed` | Reason, tool trace, trajectory bounds, gating AI-judge rubric, or custom scorer checks |
 
-## HTML Dashboard (v0.3.0)
+## HTML Dashboard (v0.4.0)
 
 The self-contained `.html` report organizes results into five workspace tabs (**Overview**, **Security & Safety**, **AI Judge**, **Cases & Queries**, and **History**) with plain-English labels, summary tables paired with deduplicated **Affected Queries** (`1` row per violated turn), one-time collapsible rubrics in the AI Judge table, and `Failures First` / `Slowest First` triage sorting with live filters built for 1,000+ query runs.
 

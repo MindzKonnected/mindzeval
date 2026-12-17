@@ -48,7 +48,7 @@ mindzeval security --list  # preview auto-generated SQL security probes
 
 ## 4. Tell us what happened
 
-MindzEval is at release `0.3.0` and community feedback directly shapes what we prioritize next:
+MindzEval is at release `0.4.0` and community feedback directly shapes what we prioritize next:
 
 - **Questions, ideas, or general feedback:** Start a thread in [GitHub Discussions](https://github.com/MindzKonnected/mindzeval/discussions).
 - **Unexpected score or bug:** Open an issue using the **"My score looks wrong"** form in the [mindzeval issue tracker](https://github.com/MindzKonnected/mindzeval/issues/new/choose). Most useful:

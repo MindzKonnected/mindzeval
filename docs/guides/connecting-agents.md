@@ -11,6 +11,7 @@ Pick the option that matches how your agent runs.
 |---|---|---|
 | Python code you can import | `type: python` | ~10 lines |
 | A service with an HTTP API (any language) | `type: http` | config only |
+| An MCP server or MCP-connected agent | `type: mcp` | config only |
 | Something you can't call during the eval | `type: outputs` | export a file |
 
 ## Python function
@@ -119,6 +120,39 @@ def answer(question):
 ```
 
 If you use a LlamaIndex workflow or `FunctionAgent` with a custom SQL tool instead of `NLSQLTableQueryEngine`, pass `history` and return `sql` (and optionally `rows`, `status`, `reason`) from your workflow state or tool call arguments.
+
+### Additional framework & semantic-layer helpers (`v0.4.0`)
+
+`mindzeval.integrations` also provides zero-dependency wrappers ready for `type: python` across modern agent SDKs and managed semantic layers:
+
+- **Agent SDKs:** `openai_agents_adapter`, `pydantic_ai_adapter`, `google_adk_adapter`
+- **Semantic layers & warehouses:** `cortex_analyst_adapter`, `databricks_genie_adapter`, `dbt_semantic_adapter` (`cube_adapter` alias)
+
+```python
+from mindzeval.integrations import openai_agents_adapter, pydantic_ai_adapter, google_adk_adapter
+
+answer = pydantic_ai_adapter(my_sql_agent, sql_tools=["run_sql"])
+```
+
+## MCP agent or tool server (`type: mcp`)
+
+Evaluate any Model Context Protocol server over `stdio`, `http`, or `sse` transport (requires `pip install "mindzeval[mcp]"`):
+
+```yaml
+agent:
+  type: mcp
+  transport: stdio            # stdio | http | sse
+  command: npx
+  args: ["-y", "@modelcontextprotocol/server-postgres", "${DB_URL}"]
+  tool_name: query_data
+  argument_map:
+    question: question
+    session_id: thread_id
+    actor: user_context       # forwards case/turn ActorContext when present
+  response:
+    answer: content.0.text
+    sql: metadata.sql
+```
 
 ### Reporting clarifications and refusals
 
