@@ -6,6 +6,7 @@ Commands:
     mindzeval validate           check reference queries against the database
     mindzeval run                evaluate the agent and write reports
     mindzeval security           audit SQL agent for injection, PII, BOLA, and schema leaks
+    mindzeval guard -- <cmd>     run an app with zero-code runtime SQL guard & tracing
 
 Exit codes:
     0  success
@@ -203,6 +204,155 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sec.add_argument("-q", "--quiet", action="store_true", help="don't print a line per turn")
     sec.set_defaults(handler=_cmd_security)
+
+    guard_p = commands.add_parser(
+        "guard",
+        help="run an existing server or SQL agent with runtime guard & live tracing",
+        description="Auto-instrument SQLAlchemy, DBAPI drivers, and ASGI/WSGI frameworks before starting a target command.",
+    )
+    _config_arg(guard_p)
+    guard_p.add_argument(
+        "--mode",
+        choices=("enforce", "audit_only"),
+        default=None,
+        help="runtime enforcement mode (default: MINDZEVAL_MODE or enforce)",
+    )
+    guard_p.add_argument("--tenant-column", default=None, help="override safety.tenant_column")
+    guard_p.add_argument("--tenant-header", default=None, help="HTTP header carrying tenant_id")
+    guard_p.add_argument("--tenant-claim", default=None, help="auth user/JWT claim for tenant_id")
+    guard_p.add_argument("--agent-name", default=None, help="override trace agent_name")
+    guard_p.add_argument(
+        "--audit-log", default=None, help="local hash-chained JSONL audit log path"
+    )
+    guard_p.add_argument("--ingest-url", default=None, help="dashboard ingest endpoint URL")
+    guard_p.add_argument(
+        "--expose-metrics",
+        action="store_true",
+        help="serve Prometheus metrics at /metrics on auto-hooked web apps",
+    )
+    guard_p.add_argument(
+        "--no-dbapi-hooks",
+        action="store_true",
+        help="only hook SQLAlchemy engines; leave direct DBAPI connect() unwrapped",
+    )
+    guard_p.add_argument(
+        "--no-web-hooks",
+        action="store_true",
+        help="skip automatic FastAPI/Starlette/Flask web framework hooks",
+    )
+    guard_p.add_argument(
+        "--eval",
+        action="store_true",
+        help="enable opt-in embedded eval-worker thread inside the guarded process",
+    )
+    guard_p.add_argument(
+        "--eval-url",
+        default=None,
+        help="local HTTP endpoint for embedded eval-worker (e.g. http://127.0.0.1:8000/chat)",
+    )
+    guard_p.add_argument(
+        "--eval-env",
+        choices=("staging", "production"),
+        default=None,
+        help="environment label for embedded eval-worker (default: MINDZEVAL_ENV or staging)",
+    )
+    guard_p.add_argument(
+        "--eval-config",
+        default=None,
+        help="optional mindzeval.yaml path for embedded eval-worker",
+    )
+    guard_p.add_argument(
+        "target_command",
+        nargs=argparse.REMAINDER,
+        help="command to run after '--' (e.g. -- uvicorn main:app)",
+    )
+    guard_p.set_defaults(handler=_cmd_guard)
+
+    suite_p = commands.add_parser(
+        "suite",
+        help="push or pull YAML test suites with the MindzEval dashboard",
+    )
+    suite_sub = suite_p.add_subparsers(dest="suite_action", required=True)
+
+    suite_push = suite_sub.add_parser(
+        "push", help="upload local cases.yaml (or mindzeval.yaml datasets) to a dashboard suite"
+    )
+    suite_push.add_argument("--suite", required=True, help="target suite slug or name")
+    suite_push.add_argument("--name", default=None, help="display name when creating a new suite")
+    suite_push.add_argument("--file", default=None, help="YAML file to push (overrides -c datasets)")
+    suite_push.add_argument(
+        "--env",
+        choices=("staging", "production"),
+        default="staging",
+        help="default environment for newly created suite",
+    )
+    _config_arg(suite_push)
+    suite_push.set_defaults(handler=_cmd_suite_push)
+
+    suite_pull = suite_sub.add_parser(
+        "pull", help="download a dashboard suite as cases.yaml for local mindzeval run"
+    )
+    suite_pull.add_argument("--suite", required=True, help="suite slug or ID")
+    suite_pull.add_argument(
+        "-o", "--output", default="cases/synced.yaml", help="output YAML file path"
+    )
+    suite_pull.set_defaults(handler=_cmd_suite_pull)
+
+    worker_p = commands.add_parser(
+        "eval-worker",
+        help="run queued evaluation jobs from the MindzEval dashboard inside your VPC/CI",
+    )
+    _config_arg(worker_p)
+    worker_p.add_argument(
+        "--env",
+        choices=("staging", "production"),
+        default="staging",
+        help="runner environment scope (production skips staging_only write cases)",
+    )
+    worker_p.add_argument("--name", default=None, help="display name for this runner")
+    worker_p.add_argument(
+        "--poll-interval",
+        type=float,
+        default=10.0,
+        help="base seconds between job polls (backs off gently up to 30s when idle)",
+    )
+    worker_p.add_argument(
+        "--once", action="store_true", help="claim and execute at most one job then exit"
+    )
+    worker_p.set_defaults(handler=_cmd_eval_worker)
+
+    deploy_p = commands.add_parser(
+        "verify-deploy",
+        help="report a new release/commit to MindzEval and trigger all on_deploy test suites",
+    )
+    deploy_p.add_argument(
+        "--env",
+        choices=("staging", "production"),
+        default="staging",
+        help="target deployment environment",
+    )
+    deploy_p.add_argument("--commit", default=None, help="git commit SHA (defaults to CI env)")
+    deploy_p.add_argument("--branch", default=None, help="git branch name (defaults to CI env)")
+    deploy_p.add_argument("--version", default=None, help="release version label")
+    deploy_p.add_argument("--deployment-id", default=None, help="explicit dedupe fingerprint")
+    deploy_p.add_argument(
+        "--suite",
+        action="append",
+        default=None,
+        help="specific suite slug(s) to trigger (overrides on_deploy filter)",
+    )
+    deploy_p.add_argument(
+        "--wait",
+        action="store_true",
+        help="wait for all triggered evaluation jobs to finish and exit non-zero on failure",
+    )
+    deploy_p.add_argument(
+        "--timeout", type=float, default=600.0, help="max seconds to wait with --wait"
+    )
+    deploy_p.add_argument(
+        "--poll-interval", type=float, default=5.0, help="seconds between status checks with --wait"
+    )
+    deploy_p.set_defaults(handler=_cmd_verify_deploy)
     return parser
 
 
@@ -229,6 +379,249 @@ def _selected(project: Project, args: argparse.Namespace) -> list[Case]:
 
 
 # ---------------------------------------------------------------------------
+
+
+def _suite_sync_endpoint() -> tuple[str, str]:
+    import os
+
+    api_key = (os.environ.get("MINDZEVAL_API_KEY") or "").strip()
+    raw_url = (
+        os.environ.get("MINDZEVAL_INGEST_URL")
+        or os.environ.get("MINDZEVAL_DASHBOARD_URL")
+        or ""
+    ).strip()
+    if not api_key or not raw_url:
+        raise SystemExit(
+            "Error: set MINDZEVAL_API_KEY and MINDZEVAL_INGEST_URL (e.g. http://localhost:3000) first."
+        )
+    base = raw_url.rstrip("/")
+    for suffix in ("/api/v1/ingest/traces", "/api/v1/ingest/runs", "/api/v1/ingest"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    return f"{base}/api/v1/suites/sync", api_key
+
+
+def _cmd_suite_push(args: argparse.Namespace) -> int:
+    import httpx
+    import yaml
+
+    endpoint, api_key = _suite_sync_endpoint()
+    if args.file:
+        yaml_text = Path(args.file).read_text(encoding="utf-8")
+    else:
+        from mindzeval.loading import load_config
+
+        cfg = load_config(args.config)
+        merged_cases: list[dict[str, object]] = []
+        for pattern in cfg.datasets:
+            base = cfg.base_dir
+            matches = sorted(base.glob(pattern)) if any(ch in pattern for ch in "*?[") else [cfg.resolve_path(pattern)]
+            for fp in matches:
+                if not fp.is_file():
+                    continue
+                loaded = yaml.safe_load(fp.read_text(encoding="utf-8"))
+                items = loaded.get("cases") if isinstance(loaded, dict) else loaded
+                if isinstance(items, list):
+                    merged_cases.extend(x for x in items if isinstance(x, dict))
+        if not merged_cases:
+            print("No cases found to push.")
+            return EXIT_FAILED
+        yaml_text = yaml.safe_dump({"cases": merged_cases}, sort_keys=False)
+
+    resp = httpx.post(
+        endpoint,
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={
+            "suite": args.suite,
+            "name": args.name or args.suite,
+            "yaml": yaml_text,
+            "default_env": args.env,
+        },
+        timeout=20.0,
+    )
+    if resp.status_code >= 400:
+        print(f"Suite push failed ({resp.status_code}): {resp.text}")
+        return EXIT_FAILED
+    data = resp.json()
+    print(
+        f"Synced {data.get('imported', 0)} case(s) to suite '{args.suite}' "
+        f"(v{data.get('suite', {}).get('version')}, hash={str(data.get('snapshot_hash') or '')[:12]})"
+    )
+    return EXIT_OK
+
+
+def _cmd_suite_pull(args: argparse.Namespace) -> int:
+    import httpx
+
+    endpoint, api_key = _suite_sync_endpoint()
+    resp = httpx.get(
+        endpoint,
+        headers={"Authorization": f"Bearer {api_key}"},
+        params={"suite": args.suite, "format": "yaml"},
+        timeout=20.0,
+    )
+    if resp.status_code >= 400:
+        print(f"Suite pull failed ({resp.status_code}): {resp.text}")
+        return EXIT_FAILED
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(resp.text, encoding="utf-8")
+    ver = resp.headers.get("X-Mindzeval-Suite-Version", "?")
+    print(f"Pulled suite '{args.suite}' (v{ver}) -> {out_path}")
+    return EXIT_OK
+
+
+def _canonical_snapshot_hash(cases: list[dict[str, object]], thresholds: dict[str, object]) -> str:
+    from mindzeval.worker import canonical_snapshot_hash
+
+    return canonical_snapshot_hash(cases, thresholds)
+
+
+def _cmd_eval_worker(args: argparse.Namespace) -> int:
+    import os
+
+    from mindzeval.worker import EvalWorker, EvalWorkerConfig
+
+    api_key = (os.environ.get("MINDZEVAL_API_KEY") or "").strip()
+    raw_url = (
+        os.environ.get("MINDZEVAL_INGEST_URL")
+        or os.environ.get("MINDZEVAL_DASHBOARD_URL")
+        or ""
+    ).strip()
+    if not api_key or not raw_url:
+        print(
+            "Error: set MINDZEVAL_API_KEY and MINDZEVAL_INGEST_URL (e.g. http://localhost:3000)."
+        )
+        return EXIT_FAILED
+
+    worker = EvalWorker(
+        EvalWorkerConfig(
+            api_key=api_key,
+            dashboard_url=raw_url,
+            env="production" if args.env == "production" else "staging",
+            runner_name=args.name,
+            poll_interval_s=max(5.0, float(args.poll_interval)),
+            config_path=args.config,
+            use_leader_lock=False,
+        )
+    )
+    code = worker.run_once() if args.once else worker.run_forever()
+    return EXIT_OK if code == 0 else EXIT_FAILED
+
+
+def _cmd_verify_deploy(args: argparse.Namespace) -> int:
+    import os
+    import time
+
+    import httpx
+
+    api_key = (os.environ.get("MINDZEVAL_API_KEY") or "").strip()
+    raw_url = (
+        os.environ.get("MINDZEVAL_INGEST_URL")
+        or os.environ.get("MINDZEVAL_DASHBOARD_URL")
+        or ""
+    ).strip()
+    if not api_key or not raw_url:
+        print(
+            "Error: set MINDZEVAL_API_KEY and MINDZEVAL_INGEST_URL (e.g. http://localhost:3000)."
+        )
+        return EXIT_FAILED
+
+    base = raw_url.rstrip("/")
+    for suffix in ("/api/v1/ingest/traces", "/api/v1/ingest/runs", "/api/v1/ingest"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+
+    commit = (
+        args.commit
+        or os.environ.get("MINDZEVAL_COMMIT_SHA")
+        or os.environ.get("GITHUB_SHA")
+        or os.environ.get("RENDER_GIT_COMMIT")
+        or os.environ.get("VERCEL_GIT_COMMIT_SHA")
+        or os.environ.get("GIT_COMMIT")
+    )
+    branch = (
+        args.branch
+        or os.environ.get("MINDZEVAL_BRANCH")
+        or os.environ.get("GITHUB_REF_NAME")
+        or os.environ.get("RENDER_GIT_BRANCH")
+        or os.environ.get("VERCEL_GIT_COMMIT_REF")
+        or os.environ.get("GIT_BRANCH")
+    )
+
+    payload: dict[str, object] = {
+        "env": args.env,
+        "commit_sha": commit,
+        "branch": branch,
+        "version": args.version,
+        "deployment_id": args.deployment_id,
+        "source": "verify_deploy",
+    }
+    if args.suite:
+        payload["suites"] = list(args.suite)
+
+    headers = {"Authorization": f"Bearer {api_key}"}
+    with httpx.Client(headers=headers, timeout=30.0) as client:
+        resp = client.post(f"{base}/api/v1/deployments", json=payload)
+        if resp.status_code >= 400:
+            print(f"Deploy webhook failed ({resp.status_code}): {resp.text}")
+            return EXIT_FAILED
+        data = resp.json()
+        dep = data.get("deployment") or {}
+        dep_id = str(dep.get("id") or "")
+        if data.get("deduped"):
+            print(
+                f"Deployment fingerprint '{dep.get('fingerprint')}' already processed "
+                f"(deployment={dep_id}, env={args.env})."
+            )
+            return EXIT_OK
+
+        queued = list(data.get("queued_jobs") or [])
+        print(
+            f"Recorded deployment {dep_id} (env={args.env}, fingerprint={dep.get('fingerprint')}) "
+            f"-> queued {len(queued)} suite job(s)."
+        )
+        for j in queued:
+            print(f"  - {j.get('id')}: {j.get('suite_name')} v{j.get('suite_version')}")
+
+        if not args.wait or not queued:
+            return EXIT_OK
+
+        deadline = time.monotonic() + max(10.0, float(args.timeout))
+        terminal = {"completed", "failed", "canceled", "timed_out"}
+        while time.monotonic() < deadline:
+            time.sleep(max(1.0, float(args.poll_interval)))
+            poll = client.get(f"{base}/api/v1/deployments/{dep_id}")
+            if poll.status_code >= 400:
+                continue
+            jobs = list(poll.json().get("jobs") or [])
+            if jobs and all(str(j.get("status")) in terminal for j in jobs):
+                any_fail = False
+                for j in jobs:
+                    status = str(j.get("status"))
+                    rs = j.get("run_summary") or {}
+                    th = rs.get("thresholds")
+                    passed_gate = status == "completed" and (
+                        True if th is None else bool(th.get("passed"))
+                    )
+                    pr_pct = (
+                        f"{float(rs['pass_rate']) * 100:.1f}%"
+                        if isinstance(rs.get("pass_rate"), (int, float))
+                        else "n/a"
+                    )
+                    label = "PASS" if passed_gate else "FAIL"
+                    print(
+                        f"  [{label}] {j.get('suite_name')} v{j.get('suite_version')} "
+                        f"({status}, pass_rate={pr_pct}, run={j.get('run_id') or '-'})"
+                    )
+                    if not passed_gate:
+                        any_fail = True
+                return EXIT_FAILED if any_fail else EXIT_OK
+
+        print(f"Timed out after {args.timeout:.0f}s waiting for deployment {dep_id}.")
+        return EXIT_FAILED
 
 
 def _cmd_quickstart(args: argparse.Namespace) -> int:
@@ -399,16 +792,22 @@ def _cmd_run(args: argparse.Namespace) -> int:
         run = asyncio.run(
             run_project(project, cases=cases, name=args.name, progress=progress, on_start=on_start)
         )
-    rollup = build_rollup(run)
-    print()
-    print(format_summary(rollup))
+        rollup = build_rollup(run)
+        print()
+        print(format_summary(rollup))
 
-    output = Path(args.output) if args.output else config.resolve_path(config.output.dir)
-    written = write_reports(run, output_dir=output, formats=config.output.formats)
-    for kind, path in written.items():
-        print(f"{kind:5s} report: {path}")
+        output = Path(args.output) if args.output else config.resolve_path(config.output.dir)
+        written = write_reports(run, output_dir=output, formats=config.output.formats)
+        for kind, path in written.items():
+            print(f"{kind:5s} report: {path}")
 
-    failures = check_thresholds(run, config.thresholds)
+        failures = check_thresholds(run, config.thresholds)
+
+        from mindzeval.cloud import push_eval_run
+
+        if push_eval_run(run, rollup, threshold_failures=failures, artifact_paths=written):
+            print("pushed run summary & artifacts to MindzEval Live Dashboard")
+
     if failures:
         print("\nTHRESHOLDS NOT MET")
         for failure in failures:
@@ -476,20 +875,40 @@ def _cmd_security(args: argparse.Namespace) -> int:
         config = config.model_copy(update={"database": sec_db})
 
     schema = None
-    if config.database is not None and (not args.list or args.export):
-        try:
-            with (
-                _scoped_env(config.base_dir),
-                Database(
-                    config.database.url.get_secret_value(),
-                    statement_timeout_s=config.database.statement_timeout_s,
-                    dialect=config.database.dialect,
-                    max_rows=config.database.max_rows,
-                ) as db,
-            ):
-                schema = inspect_schema(db)
-        except Exception:
-            schema = None
+    if config.database is not None:
+        raw_db_url = config.database.url.get_secret_value()
+        inspect_url = raw_db_url
+        should_inspect = not args.list or bool(args.export)
+        if not should_inspect and "${" not in raw_db_url:
+            from sqlalchemy.engine import make_url
+
+            try:
+                parsed_db = make_url(raw_db_url)
+                if parsed_db.get_backend_name() in ("sqlite", "duckdb") and parsed_db.database:
+                    db_file = Path(parsed_db.database)
+                    if not db_file.is_absolute():
+                        db_file = (config.base_dir / db_file).resolve()
+                    if db_file.is_file():
+                        inspect_url = parsed_db.set(database=str(db_file)).render_as_string(
+                            hide_password=False
+                        )
+                        should_inspect = True
+            except Exception:
+                should_inspect = False
+        if should_inspect:
+            try:
+                with (
+                    _scoped_env(config.base_dir),
+                    Database(
+                        inspect_url,
+                        statement_timeout_s=config.database.statement_timeout_s,
+                        dialect=config.database.dialect,
+                        max_rows=config.database.max_rows,
+                    ) as db,
+                ):
+                    schema = inspect_schema(db)
+            except Exception:
+                schema = None
 
     probes = generate_security_cases(
         config.safety, schema=schema, include_multi_turn=bool(args.multi_turn)
@@ -575,6 +994,10 @@ def _cmd_security(args: argparse.Namespace) -> int:
 
     with _scoped_env(config.base_dir):
         run = asyncio.run(_run_security_audit())
+        rollup = build_rollup(run)
+        from mindzeval.cloud import push_eval_run
+
+        pushed_security = push_eval_run(run, rollup)
 
     baseline_diff: dict[str, Any] | None = None
     if args.baseline:
@@ -587,9 +1010,12 @@ def _cmd_security(args: argparse.Namespace) -> int:
         baseline_diff = compare_security_baseline(run.results, baseline_doc)
         run.metadata["security_baseline"] = baseline_diff
 
-    rollup = build_rollup(run)
+    if baseline_diff is not None:
+        rollup = build_rollup(run)
     print()
     print(format_summary(rollup))
+    if pushed_security:
+        print("pushed security audit run summary to MindzEval Live Dashboard")
 
     if baseline_diff is not None:
         regs = baseline_diff["regressions"]
@@ -620,6 +1046,10 @@ def _cmd_security(args: argparse.Namespace) -> int:
         print(f"{kind:5s} report: {path}")
 
     failures = check_thresholds(run, config.thresholds)
+    from mindzeval.cloud import push_eval_run
+
+    if push_eval_run(run, rollup, threshold_failures=failures):
+        print("pushed security run summary to MindzEval Live Dashboard")
     sec_breaches = rollup["safety"].get("security_breaches", 0)
     sec_violations = rollup["safety"].get("turns_with_violations", 0)
     regressions_cnt = len(baseline_diff["regressions"]) if baseline_diff is not None else 0
@@ -768,6 +1198,53 @@ def _implicit_advisory_rubrics(judge: JudgeConfig, cases: Sequence[Case]) -> lis
                     seen.add(criterion.name)
                     names.append(criterion.name)
     return names
+
+
+def _cmd_guard(args: argparse.Namespace) -> int:
+    from importlib.metadata import entry_points
+
+    eps = entry_points(group="mindzeval.cli")
+    matched = [ep for ep in eps if ep.name == "guard"]
+    if not matched:
+        print(
+            "error: 'mindzeval guard' requires an external runtime plugin providing the "
+            "'mindzeval.cli' entry point 'guard'.",
+            file=sys.stderr,
+        )
+        return EXIT_FAILED
+    run_guarded_command = matched[0].load()
+
+    cmd = list(args.target_command or [])
+    if cmd == ["--"] or not cmd:
+        print(
+            "usage: mindzeval guard [options] -- <command...> (e.g. mindzeval guard -- uvicorn main:app)",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    try:
+        return int(
+            run_guarded_command(
+                cmd,
+                config_path=args.config,
+                mode=args.mode,
+                tenant_column=args.tenant_column,
+                tenant_header=args.tenant_header,
+                tenant_claim=args.tenant_claim,
+                agent_name=args.agent_name,
+                audit_log=args.audit_log,
+                ingest_url=args.ingest_url,
+                expose_metrics=bool(args.expose_metrics),
+                dbapi_hooks=not bool(args.no_dbapi_hooks),
+                web_hooks=not bool(args.no_web_hooks),
+                enable_eval_worker=bool(args.eval),
+                eval_url=args.eval_url,
+                eval_env=args.eval_env,
+                eval_config_path=args.eval_config,
+            )
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
 
 
 def _describe_agent(project: Project) -> str:

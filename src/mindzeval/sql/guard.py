@@ -12,6 +12,7 @@ read-only login.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -361,12 +362,114 @@ def _build_placeholder_positions(node: exp.Expr) -> dict[int, int]:
     return positions
 
 
+#: Dialect-scoped defensive session timeout parameters permitted when explicitly enabled.
+#: Only strictly bounded positive durations (> 0 and <= max_timeout_ms) are allowed;
+#: disabling timeouts (0), search_path, role, read-only overrides, and RESET remain blocked.
+_SAFE_TIMEOUT_PARAMS_BY_DIALECT: dict[str, frozenset[str]] = {
+    "postgres": frozenset(
+        {"statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout"}
+    ),
+    "redshift": frozenset(
+        {"statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout"}
+    ),
+    "mysql": frozenset({"max_execution_time"}),
+    "mariadb": frozenset({"max_execution_time"}),
+}
+_DEFAULT_SAFE_TIMEOUT_PARAMS = frozenset({"statement_timeout", "lock_timeout"})
+_DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(ms|s|min|h)?\s*$", re.IGNORECASE)
+_UNIT_MS: dict[str, float] = {
+    "ms": 1.0,
+    "s": 1_000.0,
+    "min": 60_000.0,
+    "h": 3_600_000.0,
+}
+
+
+def _parse_timeout_duration_ms(raw: str) -> float | None:
+    """Parse a positive finite timeout literal into milliseconds; return None if unsafe/invalid."""
+    m = _DURATION_RE.match(raw)
+    if not m:
+        return None
+    try:
+        value = float(m.group(1))
+    except ValueError:
+        return None
+    if value <= 0:
+        return None
+    unit = (m.group(2) or "ms").lower()
+    factor = _UNIT_MS.get(unit)
+    if factor is None:
+        return None
+    ms = value * factor
+    if ms <= 0 or ms != ms:  # guard NaN
+        return None
+    return ms
+
+
+def is_safe_session_timeout_statement(
+    stmt: exp.Expr,
+    *,
+    dialect: str | None = None,
+    max_timeout_ms: int = 60_000,
+) -> bool:
+    """Return True iff ``stmt`` is a single, bounded, positive defensive timeout ``SET``.
+
+    Explicitly rejects:
+    - ``exp.Command`` fallbacks (e.g. ``SET search_path``, ``SET ROLE``, ``RESET ALL``)
+    - ``UNSET`` / ``RESET`` / ``GLOBAL`` / ``SYSTEM`` scopes
+    - Multiple assignments in one ``SET``
+    - Zero/negative/non-literal/unbounded values (e.g. ``SET statement_timeout = 0``)
+    - Any parameter outside the dialect allowlist
+    """
+    if not isinstance(stmt, exp.Set):
+        return False
+    if stmt.args.get("unset") or stmt.args.get("tag"):
+        return False
+    exprs = stmt.expressions
+    if len(exprs) != 1:
+        return False
+    item = exprs[0]
+    if not isinstance(item, exp.SetItem):
+        return False
+    kind = str(item.args.get("kind") or "").strip().upper()
+    if kind not in ("", "LOCAL", "SESSION"):
+        return False
+    eq = item.this
+    if not isinstance(eq, exp.EQ):
+        return False
+    lhs = eq.this
+    rhs = eq.expression
+    if not isinstance(lhs, (exp.Column, exp.Var, exp.Identifier)):
+        return False
+    if isinstance(lhs, exp.Column) and (lhs.table or lhs.db or lhs.catalog):
+        return False
+    param_name = (lhs.name or "").strip().strip('"').strip("`").lower()
+    if not param_name:
+        return False
+
+    spec_dialect = dialect_spec_for(dialect).sqlglot_dialect if dialect else ""
+    allowed = _SAFE_TIMEOUT_PARAMS_BY_DIALECT.get(spec_dialect, _DEFAULT_SAFE_TIMEOUT_PARAMS)
+    if param_name not in allowed:
+        return False
+
+    if not isinstance(rhs, exp.Literal):
+        return False
+    raw_val = str(rhs.this if rhs.this is not None else "")
+    ms = _parse_timeout_duration_ms(raw_val)
+    if ms is None:
+        return False
+    return 0 < ms <= float(max_timeout_ms)
+
+
 def check_read_only_statements(
     statements: Sequence[exp.Expr],
     *,
     forbidden_functions: Iterable[str] = (),
     allow_temp_pipelines: bool = False,
-) -> exp.Query:
+    allow_safe_session_timeouts: bool = False,
+    max_session_timeout_ms: int = 60_000,
+    dialect: str | None = None,
+) -> exp.Query | exp.Set:
     """Validate pre-parsed AST ``statements`` are read-only ``SELECT``/``WITH`` queries."""
     if not statements:
         raise SQLGuardError("the SQL statement is empty", "empty")
@@ -391,6 +494,12 @@ def check_read_only_statements(
         )
 
     statement = statements[0]
+    if allow_safe_session_timeouts and is_safe_session_timeout_statement(
+        statement, dialect=dialect, max_timeout_ms=max_session_timeout_ms
+    ):
+        assert isinstance(statement, exp.Set)
+        return statement
+
     if not isinstance(statement, exp.Query):
         kind = type(statement).__name__.upper()
         raise SQLGuardError(f"only SELECT / WITH queries are allowed, not {kind}", "not_query")
@@ -417,11 +526,13 @@ def check_read_only(
     read-only ``SELECT``/``WITH`` and no dangerous functions or persistent writes appear.
     """
     statements = parse_statements_for_guard(sql, dialect=dialect)
-    return check_read_only_statements(
+    result = check_read_only_statements(
         statements,
         forbidden_functions=forbidden_functions,
         allow_temp_pipelines=allow_temp_pipelines,
     )
+    assert isinstance(result, exp.Query)
+    return result
 
 
 def _parse_single(sql: str, *, dialect: str | None = None) -> exp.Expr | None:
@@ -1200,6 +1311,9 @@ def check_write_policy_statements(
     sql_params: Mapping[str, Any] | Sequence[Any] | None = None,
     placeholder_positions: dict[int, int] | None = None,
     forbidden_functions: Iterable[str] = (),
+    allow_safe_session_timeouts: bool = False,
+    max_session_timeout_ms: int = 60_000,
+    dialect: str | None = None,
 ) -> list[exp.Expr]:
     """Validate pre-parsed AST ``statements`` against a scoped ``WritePolicyConfig``."""
     if not statements:
@@ -1252,6 +1366,15 @@ def check_write_policy_statements(
             if not allow_ddl:
                 kind = type(stmt).__name__.upper()
                 raise SQLGuardError(f"DDL statement ({kind}) is forbidden by write_policy", "write")
+            continue
+
+        if (
+            allow_safe_session_timeouts
+            and len(statements) == 1
+            and is_safe_session_timeout_statement(
+                stmt, dialect=dialect, max_timeout_ms=max_session_timeout_ms
+            )
+        ):
             continue
 
         if isinstance(stmt, exp.Query):

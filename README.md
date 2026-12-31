@@ -75,6 +75,29 @@ Connect your existing SQL agent with zero mandatory framework dependencies — e
 - **[Custom Python agents](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/custom-agents.md):** Keep full flexibility with any sync/async Python function (`type: python`), plus built-in helpers for OpenAI Agents SDK (`openai_agents_adapter`), PydanticAI (`pydantic_ai_adapter`), Google ADK (`google_adk_adapter`), Snowflake Cortex Analyst (`cortex_analyst_adapter`), Databricks Genie (`databricks_genie_adapter`), Cube (`cube_adapter`), and dbt Semantic Layer (`dbt_semantic_adapter`).
 - **[MCP & HTTP-based agents](https://github.com/MindzKonnected/mindzeval/blob/main/docs/integrations/custom-agents.md#http-based-agents):** Evaluate Model Context Protocol agents/servers (`type: mcp`) as well as TypeScript, Go, Java, or microservice SQL agents directly over REST (`type: http`).
 
+## Dashboard Sync & Runtime Plugin Hooks
+
+MindzEval's core evaluation engine remains completely standalone and open source (Apache-2.0). When connecting to a MindzEval dashboard:
+
+```bash
+# Optional: sync suites, run queued evaluation jobs, or trigger on-deploy suites
+export MINDZEVAL_API_KEY="mz_live_..."
+export MINDZEVAL_INGEST_URL="https://mindzeval.example.com"
+
+mindzeval suite push --suite smoke -c mindzeval.yaml
+mindzeval suite pull --suite smoke -o cases/synced.yaml
+mindzeval eval-worker -c mindzeval.yaml --env staging
+mindzeval verify-deploy --env staging --wait
+```
+
+External runtime plugins can integrate via Python `importlib.metadata` entry points:
+
+- `mindzeval.runtime` (`protect_app`) → `mindzeval.protect_app(...)`
+- `mindzeval.cli` (`guard`) → `mindzeval guard -- <command>`
+- `mindzeval.adapters` (`correlated`) → correlated HTTP replay inside `mindzeval eval-worker`
+
+See [CLI & plugin hooks](https://github.com/MindzKonnected/mindzeval/blob/main/docs/reference/cli-and-plugins.md) for full details.
+
 ## Documentation
 
 - [Getting started](https://github.com/MindzKonnected/mindzeval/blob/main/docs/getting-started.md): install, try the example, connect your agent

@@ -4,6 +4,29 @@ All notable changes to MindzEval are recorded here. The project follows
 [semantic versioning](https://semver.org/); until `1.0` the public interfaces may change
 between minor versions.
 
+## [Unreleased]
+
+### Added
+- **Dashboard sync & evaluation worker (`cloud.py`, `worker.py`, `cli.py`):**
+  - Added `mindzeval.cloud` lightweight HTTP helpers (`resolve_ingest_url`, `push_eval_run`, `report_deployment_fingerprint`) to optionally upload `mindzeval run` / `mindzeval security` summaries and HTML/CSV/JSON artifacts when `MINDZEVAL_API_KEY` and `MINDZEVAL_INGEST_URL` are set (fails softly so network issues never override CI threshold gates).
+  - Added shared `EvalWorker` (`mindzeval eval-worker`) with SHA-256 snapshot verification, `fencing_token` conflict protection, cancellation polling, POSIX advisory leader locking (`fcntl.flock`), dynamic auth/`/login` token refresh, and automatic `staging_only` skipping in `env="production"`.
+  - Added `mindzeval suite push` / `mindzeval suite pull` for syncing YAML test suites with a MindzEval dashboard workspace, and `mindzeval verify-deploy` for triggering `on_deploy` evaluation suites.
+- **Open-core plugin entry points (`__init__.py`, `cli.py`, `worker.py`):**
+  - Added `importlib.metadata` discovery hooks for optional external runtime plugins:
+    - `mindzeval.runtime` (`protect_app`) — powers `mindzeval.protect_app(...)`
+    - `mindzeval.cli` (`guard`) — powers `mindzeval guard -- <command>`
+    - `mindzeval.adapters` (`correlated`) — enables correlated HTTP SQL replay in `EvalWorker` (logs an explicit warning and falls back to plain `HttpAdapter` when absent)
+- **HTTP request correlation (`adapters/http.py`):**
+  - Added opt-in `HttpAdapter(emit_request_id=True)` to attach `X-Request-ID` headers and preserve `_request_id` in response trace metadata.
+- **Bounded defensive session timeouts (`sql/guard.py`):**
+  - Added `is_safe_session_timeout_statement()` and opt-in `allow_safe_session_timeouts` support in `check_read_only_statements` / `check_write_policy_statements` (disabled by default; strictly allows single positive finite `SET` timeout literals within `max_session_timeout_ms`).
+- **Documentation (`docs/reference/cli-and-plugins.md`):**
+  - Documented the new CLI subcommands, dashboard upload env vars, and `importlib.metadata` plugin entry points.
+
+### Changed
+- **HTML report palette (`report.py`):**
+  - Updated standalone HTML report styling to the Moss & Mist dark surface palette (`#0E1410`, `#17201A`, `#A4C4A4`).
+
 ## [0.4.0] - 2026-12-17
 
 ### Added
