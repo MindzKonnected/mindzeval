@@ -67,7 +67,11 @@ class HttpAdapter(Adapter):
         headers = {"Accept": "application/json", **config.headers}
         request_id: str | None = None
         if self._emit_request_id:
-            request_id = headers.get("X-Request-ID") or headers.get("x-request-id") or f"mz_eval_{uuid.uuid4().hex[:16]}"
+            request_id = (
+                headers.get("X-Request-ID")
+                or headers.get("x-request-id")
+                or f"mz_eval_{uuid.uuid4().hex[:16]}"
+            )
             headers["X-Request-ID"] = request_id
         if request.actor is not None:
             if request.actor.token:

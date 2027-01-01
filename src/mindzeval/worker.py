@@ -242,7 +242,9 @@ def build_project_from_runtime(
     elif eval_target is not None:
         raw_mod = str(getattr(eval_target, "__module__", "mindzeval") or "mindzeval")
         safe_mod = ".".join(re.sub(r"\W+", "_", p).strip("_") or "app" for p in raw_mod.split("."))
-        raw_qual = str(getattr(eval_target, "__qualname__", getattr(eval_target, "__name__", "agent")))
+        raw_qual = str(
+            getattr(eval_target, "__qualname__", getattr(eval_target, "__name__", "agent"))
+        )
         raw_attr = raw_qual.split(".")[-1]
         safe_attr = re.sub(r"\W+", "_", raw_attr).strip("_") or "inline_agent"
         if safe_attr[0].isdigit():
@@ -433,7 +435,11 @@ class EvalWorker:
         from mindzeval.adapters.http import HttpAdapter
         from mindzeval.adapters.python import PythonAdapter
 
-        if self.config.eval_target is not None and not self.config.config_path and not self.config.eval_url:
+        if (
+            self.config.eval_target is not None
+            and not self.config.config_path
+            and not self.config.eval_url
+        ):
             return PythonAdapter(self.config.eval_target, name=self.config.project_name)
 
         if project.config.agent.type == "http":
@@ -483,9 +489,7 @@ class EvalWorker:
 
         # Verify snapshot integrity strictly before executing any query
         if expected_hash and snapshot is not None:
-            actual_hash = canonical_snapshot_hash(
-                raw_cases, dict(snapshot.get("thresholds") or {})
-            )
+            actual_hash = canonical_snapshot_hash(raw_cases, dict(snapshot.get("thresholds") or {}))
             if actual_hash != expected_hash:
                 client.post(
                     f"{self.base_url}/api/v1/runner/jobs/{job_id}/complete",
@@ -599,9 +603,7 @@ class EvalWorker:
                     if isinstance(snap_thresh.get("max_security_breaches"), (int, float)):
                         eff_thresh = eff_thresh.model_copy(
                             update={
-                                "max_security_violations": int(
-                                    snap_thresh["max_security_breaches"]
-                                )
+                                "max_security_violations": int(snap_thresh["max_security_breaches"])
                             }
                         )
                         has_any_gate = True
@@ -613,7 +615,9 @@ class EvalWorker:
                     if has_any_gate:
                         failures_list = list(check_thresholds(run, eff_thresh))
                         if isinstance(max_p95_gate, (int, float)) and max_p95_gate > 0:
-                            actual_p95 = float((rollup.get("cost") or {}).get("p95_latency_ms") or 0.0)
+                            actual_p95 = float(
+                                (rollup.get("cost") or {}).get("p95_latency_ms") or 0.0
+                            )
                             if actual_p95 > float(max_p95_gate):
                                 failures_list.append(
                                     f"p95_latency_ms {actual_p95:.0f}ms exceeds threshold {float(max_p95_gate):.0f}ms"
@@ -640,9 +644,7 @@ class EvalWorker:
                 },
             )
             if comp.status_code == 409:
-                self._emit(
-                    f"[eval-worker] Job {job_id} completion rejected (stale fence#{fence})."
-                )
+                self._emit(f"[eval-worker] Job {job_id} completion rejected (stale fence#{fence}).")
             else:
                 self._emit(
                     f"[eval-worker] Completed job {job_id} -> run #{run.run_id} "
@@ -696,7 +698,9 @@ class EvalWorker:
             if not job:
                 self._emit("[eval-worker] No queued jobs available.")
                 return 0
-            return self._execute_claimed_job(client, project_cfg, dialect, job, claimed.get("snapshot"))
+            return self._execute_claimed_job(
+                client, project_cfg, dialect, job, claimed.get("snapshot")
+            )
 
     def run_forever(self) -> int:
         """Run the polling loop until ``stop()`` is called."""

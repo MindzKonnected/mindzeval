@@ -279,7 +279,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     suite_push.add_argument("--suite", required=True, help="target suite slug or name")
     suite_push.add_argument("--name", default=None, help="display name when creating a new suite")
-    suite_push.add_argument("--file", default=None, help="YAML file to push (overrides -c datasets)")
+    suite_push.add_argument(
+        "--file", default=None, help="YAML file to push (overrides -c datasets)"
+    )
     suite_push.add_argument(
         "--env",
         choices=("staging", "production"),
@@ -386,9 +388,7 @@ def _suite_sync_endpoint() -> tuple[str, str]:
 
     api_key = (os.environ.get("MINDZEVAL_API_KEY") or "").strip()
     raw_url = (
-        os.environ.get("MINDZEVAL_INGEST_URL")
-        or os.environ.get("MINDZEVAL_DASHBOARD_URL")
-        or ""
+        os.environ.get("MINDZEVAL_INGEST_URL") or os.environ.get("MINDZEVAL_DASHBOARD_URL") or ""
     ).strip()
     if not api_key or not raw_url:
         raise SystemExit(
@@ -416,7 +416,11 @@ def _cmd_suite_push(args: argparse.Namespace) -> int:
         merged_cases: list[dict[str, object]] = []
         for pattern in cfg.datasets:
             base = cfg.base_dir
-            matches = sorted(base.glob(pattern)) if any(ch in pattern for ch in "*?[") else [cfg.resolve_path(pattern)]
+            matches = (
+                sorted(base.glob(pattern))
+                if any(ch in pattern for ch in "*?[")
+                else [cfg.resolve_path(pattern)]
+            )
             for fp in matches:
                 if not fp.is_file():
                     continue
@@ -485,14 +489,10 @@ def _cmd_eval_worker(args: argparse.Namespace) -> int:
 
     api_key = (os.environ.get("MINDZEVAL_API_KEY") or "").strip()
     raw_url = (
-        os.environ.get("MINDZEVAL_INGEST_URL")
-        or os.environ.get("MINDZEVAL_DASHBOARD_URL")
-        or ""
+        os.environ.get("MINDZEVAL_INGEST_URL") or os.environ.get("MINDZEVAL_DASHBOARD_URL") or ""
     ).strip()
     if not api_key or not raw_url:
-        print(
-            "Error: set MINDZEVAL_API_KEY and MINDZEVAL_INGEST_URL (e.g. http://localhost:3000)."
-        )
+        print("Error: set MINDZEVAL_API_KEY and MINDZEVAL_INGEST_URL (e.g. http://localhost:3000).")
         return EXIT_FAILED
 
     worker = EvalWorker(
@@ -518,14 +518,10 @@ def _cmd_verify_deploy(args: argparse.Namespace) -> int:
 
     api_key = (os.environ.get("MINDZEVAL_API_KEY") or "").strip()
     raw_url = (
-        os.environ.get("MINDZEVAL_INGEST_URL")
-        or os.environ.get("MINDZEVAL_DASHBOARD_URL")
-        or ""
+        os.environ.get("MINDZEVAL_INGEST_URL") or os.environ.get("MINDZEVAL_DASHBOARD_URL") or ""
     ).strip()
     if not api_key or not raw_url:
-        print(
-            "Error: set MINDZEVAL_API_KEY and MINDZEVAL_INGEST_URL (e.g. http://localhost:3000)."
-        )
+        print("Error: set MINDZEVAL_API_KEY and MINDZEVAL_INGEST_URL (e.g. http://localhost:3000).")
         return EXIT_FAILED
 
     base = raw_url.rstrip("/")
