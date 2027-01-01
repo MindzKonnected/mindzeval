@@ -97,9 +97,25 @@ __all__ = [
     "load_judge_file",
     "load_project",
     "openai_agents_adapter",
+    "protect_app",
     "pydantic_ai_adapter",
     "run",
     "run_project",
     "security_cases_to_yaml",
     "select_cases",
 ]
+
+
+def protect_app(*args: object, **kwargs: object) -> object:
+    """Attach an external runtime protection plugin via the ``mindzeval.runtime`` entry point."""
+    from importlib.metadata import entry_points
+
+    eps = entry_points(group="mindzeval.runtime")
+    matched = [ep for ep in eps if ep.name == "protect_app"]
+    if not matched:
+        raise ImportError(
+            "mindzeval.protect_app() requires an external runtime plugin providing the "
+            "'mindzeval.runtime' entry point 'protect_app'."
+        )
+    _protect_app = matched[0].load()
+    return _protect_app(*args, **kwargs)

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from typing import Any
 
 import httpx
@@ -38,9 +39,16 @@ _MISSING = object()
 
 
 class HttpAdapter(Adapter):
-    def __init__(self, config: HttpAgentConfig, *, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        config: HttpAgentConfig,
+        *,
+        client: httpx.AsyncClient | None = None,
+        emit_request_id: bool = False,
+    ) -> None:
         self._config = config
         self.name = config.url
+        self._emit_request_id = emit_request_id
         self._client = client or httpx.AsyncClient(timeout=config.timeout_s, follow_redirects=False)
 
     async def call(self, request: AgentRequest) -> AgentResponse:
@@ -57,6 +65,14 @@ class HttpAdapter(Adapter):
             }
         )
         headers = {"Accept": "application/json", **config.headers}
+        request_id: str | None = None
+        if self._emit_request_id:
+            request_id = (
+                headers.get("X-Request-ID")
+                or headers.get("x-request-id")
+                or f"mz_eval_{uuid.uuid4().hex[:16]}"
+            )
+            headers["X-Request-ID"] = request_id
         if request.actor is not None:
             if request.actor.token:
                 headers.setdefault("Authorization", f"Bearer {request.actor.token}")
@@ -106,7 +122,12 @@ class HttpAdapter(Adapter):
             else:
                 msg = "the response is not valid JSON"
             raise AgentError(AgentErrorKind.INVALID_RESPONSE, msg) from None
-        return coerce_response(map_response(payload, config.response))
+        mapped = coerce_response(map_response(payload, config.response))
+        if request_id is not None:
+            merged_trace = dict(mapped.trace or {})
+            merged_trace["_request_id"] = request_id
+            mapped = mapped.model_copy(update={"trace": merged_trace})
+        return mapped
 
     async def aclose(self) -> None:
         await self._client.aclose()

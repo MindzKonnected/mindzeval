@@ -4,6 +4,22 @@ All notable changes to MindzEval are recorded here. The project follows
 [semantic versioning](https://semver.org/); until `1.0` the public interfaces may change
 between minor versions.
 
+## [Unreleased]
+
+## [0.5.0] - 2027-01-01
+
+### Added
+- **Plugin extension hooks (`__init__.py`, `cli.py`, `worker.py`):**
+  - Added `importlib.metadata` entry-point discovery (`mindzeval.runtime`, `mindzeval.cli`, `mindzeval.adapters`) for optional external runtime plugins.
+- **HTTP request correlation (`adapters/http.py`):**
+  - Added opt-in `HttpAdapter(emit_request_id=True)` to attach `X-Request-ID` headers and preserve `_request_id` in response trace metadata.
+- **Bounded defensive session timeouts (`sql/guard.py`):**
+  - Added `is_safe_session_timeout_statement()` and opt-in `allow_safe_session_timeouts` support in `check_read_only_statements` / `check_write_policy_statements` (disabled by default; strictly allows single positive finite `SET` timeout literals within `max_session_timeout_ms`).
+
+### Changed
+- **HTML report palette (`report.py`):**
+  - Updated standalone HTML report styling to the Moss & Mist dark surface palette (`#0E1410`, `#17201A`, `#A4C4A4`).
+
 ## [0.4.0] - 2026-12-17
 
 ### Added
