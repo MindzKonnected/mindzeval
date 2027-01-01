@@ -6,7 +6,7 @@
 [![Python 3.11+](https://img.shields.io/pypi/pyversions/mindzeval)](https://pypi.org/project/mindzeval/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://github.com/MindzKonnected/mindzeval/blob/main/LICENSE)
 
-> **Release `0.4.0` · New here?** Start with [getting started](https://github.com/MindzKonnected/mindzeval/blob/main/docs/getting-started.md). **Tell us what you think** in [Discussions](https://github.com/MindzKonnected/mindzeval/discussions), or report an unexpected verdict via [My score looks wrong](https://github.com/MindzKonnected/mindzeval/issues/new/choose).
+> **Release `0.5.0` · New here?** Start with [getting started](https://github.com/MindzKonnected/mindzeval/blob/main/docs/getting-started.md). **Tell us what you think** in [Discussions](https://github.com/MindzKonnected/mindzeval/discussions), or report an unexpected verdict via [My score looks wrong](https://github.com/MindzKonnected/mindzeval/issues/new/choose).
 
 ```bash
 pip install mindzeval                 # or: pip install "mindzeval[postgres]"

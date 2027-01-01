@@ -6,6 +6,8 @@ between minor versions.
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-01
+
 ### Added
 - **Plugin extension hooks (`__init__.py`, `cli.py`, `worker.py`):**
   - Added `importlib.metadata` entry-point discovery (`mindzeval.runtime`, `mindzeval.cli`, `mindzeval.adapters`) for optional external runtime plugins.

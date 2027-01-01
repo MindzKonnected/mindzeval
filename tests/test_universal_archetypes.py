@@ -99,7 +99,7 @@ def _seed_sqlite_crud_db(path: Path) -> str:
 
 
 def test_version_bumped_to_0_4_0() -> None:
-    assert __version__ == "0.4.0"
+    assert __version__ == "0.5.0"
 
 
 def test_ast_limit_stripping_across_dialects() -> None:
